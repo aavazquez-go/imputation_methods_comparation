@@ -1055,7 +1055,8 @@ class ImputationExperiment:
     
     def run_experiment_repeated_holdout(self, X, y=None, missing_rate=0.2, test_size=0.3,
                                        n_repeats=5, inner_cv_splits=5, n_trials_optuna=30,
-                                       tune_methods=None, metric='mse', random_state=None):
+                                       tune_methods=None, metric='mse', random_state=None,
+                                       checkpoint=None, resume=True):
         """
         Ejecuta esquema: Hold-out 70/30 repetido + 5-CV interno con Optuna (solo train).
         Para cada repetición:
@@ -1101,13 +1102,30 @@ class ImputationExperiment:
         
         # Estructura resultados
         results_by_repeat = {m: [] for m in methods_to_eval}
+
+        # Reanudación: precargar repeticiones ya completadas
+        completed = {}
+        if checkpoint is not None and resume:
+            completed = checkpoint.load().reps
+            for rep_num in sorted(completed):
+                rec_results = completed[rep_num].get('results', {})
+                for mname in methods_to_eval:
+                    if mname in rec_results:
+                        results_by_repeat[mname].append(rec_results[mname])
         
         for rep in range(n_repeats):
             print(f"\n{'='*60}")
             print(f"REPETICIÓN {rep+1}/{n_repeats}")
             print(f"{'='*60}")
-            rep_seed = rng.integers(0, 10**9)
+            rep_seed = int(rng.integers(0, 10**9))
+            if (rep + 1) in completed:
+                print(f"Repetición {rep+1} ya completada en checkpoint; se omite")
+                if completed[rep + 1].get('rep_seed') != rep_seed:
+                    print(f"Aviso: la semilla guardada para la repetición {rep+1} "
+                          f"({completed[rep + 1].get('rep_seed')}) no coincide con la esperada ({rep_seed})")
+                continue
             rng_rep = np.random.default_rng(rep_seed)
+            rep_best_params = {}
             
             # Split 70/30
             n = X_complete.shape[0]
@@ -1149,6 +1167,7 @@ class ImputationExperiment:
                             metric=metric,
                             random_state=rep_seed
                         )
+                        rep_best_params[mname] = best_params
                         # Reentrenar con TODO train70 usando best_params
                         imputer_final = self._build_imputer_with_params(mname, best_params)
                     else:
@@ -1176,7 +1195,15 @@ class ImputationExperiment:
                 except Exception as e:
                     print(f"Error en {mname} rep {rep+1}: {e}")
                     results_by_repeat[mname].append({'mse': np.nan, 'mae': np.nan, 'r2': np.nan})
-        
+
+            if checkpoint is not None:
+                results_this_rep = {
+                    mname: results_by_repeat[mname][-1]
+                    for mname in methods_to_eval
+                    if results_by_repeat[mname]
+                }
+                checkpoint.append_rep(rep + 1, rep_seed, results_this_rep, rep_best_params)
+
         # Calcular agregados
         self.repeated_results = {
             'by_repeat': results_by_repeat,
