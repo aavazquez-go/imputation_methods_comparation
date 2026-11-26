@@ -19,10 +19,12 @@ from clases import ImputationExperiment
 import tensorflow as tf
 
 gpus = tf.config.list_physical_devices('GPU')
-assert gpus, "No hay GPU visible: revisa tensorflow[and-cuda] / workaround cusolver"
-for g in gpus:
-    tf.config.experimental.set_memory_growth(g, True)
-print("[INFO]", tf.keras.utils.get_source_inputs if False else gpus)  # o simplemente print(gpus)
+if gpus:
+    for g in gpus:
+        tf.config.experimental.set_memory_growth(g, True)
+    print("[INFO]", gpus)
+else:
+    print("[AVISO] No hay GPU visible; el script puede continuar con TensorFlow en CPU.")
 import experiment_state
 
 N_REPEATS = 5
@@ -113,7 +115,8 @@ def main():
     rng_sub = np.random.default_rng(42)
     mask = ~np.isnan(X).any(axis=1)
     X_complete = X[mask]
-    X = X_complete[rng_sub.choice(len(X_complete), size=50000, replace=False)]
+    sample_size = min(50000, len(X_complete))
+    X = X_complete[rng_sub.choice(len(X_complete), size=sample_size, replace=False)]
     print(f"Dataset: {X.shape[0]} muestras, {X.shape[1]} features")
     
     # Inicializar experimento
