@@ -1103,15 +1103,13 @@ class ImputationExperiment:
         # Estructura resultados
         results_by_repeat = {m: [] for m in methods_to_eval}
 
-        # Reanudación: precargar repeticiones ya completadas
+        # Reanudación: con resume=False se descarta el checkpoint anterior
         completed = {}
-        if checkpoint is not None and resume:
-            completed = checkpoint.load().reps
-            for rep_num in sorted(completed):
-                rec_results = completed[rep_num].get('results', {})
-                for mname in methods_to_eval:
-                    if mname in rec_results:
-                        results_by_repeat[mname].append(rec_results[mname])
+        if checkpoint is not None:
+            if resume:
+                completed = checkpoint.load().reps
+            else:
+                checkpoint.reset()
         
         for rep in range(n_repeats):
             print(f"\n{'='*60}")
@@ -1123,9 +1121,14 @@ class ImputationExperiment:
                 if completed[rep + 1].get('rep_seed') != rep_seed:
                     print(f"Aviso: la semilla guardada para la repetición {rep+1} "
                           f"({completed[rep + 1].get('rep_seed')}) no coincide con la esperada ({rep_seed})")
+                rec_results = completed[rep + 1].get('results', {})
+                for mname in methods_to_eval:
+                    if mname in rec_results:
+                        results_by_repeat[mname].append(rec_results[mname])
                 continue
             rng_rep = np.random.default_rng(rep_seed)
             rep_best_params = {}
+            rep_failed = False
             
             # Split 70/30
             n = X_complete.shape[0]
@@ -1194,9 +1197,10 @@ class ImputationExperiment:
                     print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | MSE={res_te['mse']:.4f} MAE={res_te['mae']:.4f} R²={res_te['r2']:.4f}")
                 except Exception as e:
                     print(f"Error en {mname} rep {rep+1}: {e}")
+                    rep_failed = True
                     results_by_repeat[mname].append({'mse': np.nan, 'mae': np.nan, 'r2': np.nan})
 
-            if checkpoint is not None:
+            if checkpoint is not None and not rep_failed:
                 results_this_rep = {
                     mname: results_by_repeat[mname][-1]
                     for mname in methods_to_eval

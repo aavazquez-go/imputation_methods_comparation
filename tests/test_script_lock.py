@@ -20,11 +20,10 @@ class ScriptLockTests(unittest.TestCase):
     @patch("pandas.read_csv", return_value=pd.DataFrame({"a": [1.0, 2.0]}))
     def test_main_builds_expected_meta(self, _read_csv, mock_cp, _cleanup, _lock):
         mock_cp.return_value.load.return_value.reps = {}
-        with patch("clases.ImputationExperiment"):
-            try:
-                script.main()
-            except Exception:
-                pass
+        with patch("imputation_experiment_optuna.ImputationExperiment") as mock_exp:
+            script.main()
+        run_kwargs = mock_exp.return_value.run_experiment_repeated_holdout.call_args.kwargs
+        self.assertIs(run_kwargs["checkpoint"], mock_cp.return_value)
         kwargs = mock_cp.return_value.validate_meta.call_args.args[0]
         self.assertEqual(kwargs["random_state"], script.SEED)
         self.assertEqual(kwargs["n_repeats"], script.N_REPEATS)

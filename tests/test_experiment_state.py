@@ -49,6 +49,54 @@ class LockTests(unittest.TestCase):
         with open(self.path) as f:
             self.assertEqual(json.load(f)["pid"], os.getpid())
 
+    def test_stale_lock_is_not_deleted_if_replaced_before_unlink(self):
+        with open(self.path, "w") as f:
+            json.dump({"pid": 999999, "host": socket.gethostname(), "timestamp": "old"}, f)
+        calls = {"n": 0}
+
+        def replace_lock(_pid):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                with open(self.path, "w") as f:
+                    json.dump({"pid": os.getpid(), "host": socket.gethostname(),
+                               "timestamp": "new"}, f)
+                return False
+            return True
+
+        with patch("experiment_state.pid_alive", side_effect=replace_lock):
+            ok, info = acquire_experiment_lock(self.path)
+        self.assertFalse(ok)
+        self.assertIn(str(os.getpid()), info)
+        with open(self.path) as f:
+            self.assertEqual(json.load(f)["timestamp"], "new")
+
+    def test_stale_lock_unlink_race_is_tolerated(self):
+        with open(self.path, "w") as f:
+            json.dump({"pid": 999999, "host": socket.gethostname(), "timestamp": "old"}, f)
+        real_unlink = os.unlink
+
+        def unlink_then_race(path):
+            real_unlink(path)
+            raise FileNotFoundError(path)
+
+        with patch("experiment_state.pid_alive", return_value=False), \
+                patch("experiment_state.os.unlink", side_effect=unlink_then_race):
+            ok, _ = acquire_experiment_lock(self.path)
+        self.assertTrue(ok)
+
+    def test_release_does_not_delete_lock_owned_by_another_host(self):
+        ok, _ = acquire_experiment_lock(self.path)
+        self.assertTrue(ok)
+        with open(self.path) as f:
+            data = json.load(f)
+        foreign = {**data, "host": "otra", "token": "otro-token"}
+        with open(self.path, "w") as f:
+            json.dump(foreign, f)
+        release_experiment_lock(self.path)
+        self.assertTrue(os.path.exists(self.path))
+        with open(self.path) as f:
+            self.assertEqual(json.load(f), foreign)
+
     def test_release_removes_lock(self):
         acquire_experiment_lock(self.path)
         release_experiment_lock(self.path)
@@ -104,6 +152,17 @@ class CheckpointTests(unittest.TestCase):
             f.write('{"rep": 2, "rep_seed":')
         state = Checkpoint(self.path).load()
         self.assertEqual(sorted(state.reps), [1])
+
+    def test_append_repairs_truncated_last_line(self):
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        cp.append_rep(1, 111, {"mean": {"mse": 0.1}}, {})
+        with open(self.path, "a") as f:
+            f.write('{"rep": 2, "rep_seed":')
+        cp.append_rep(2, 222, {"mean": {"mse": 0.2}}, {})
+        state = Checkpoint(self.path).load()
+        self.assertEqual(sorted(state.reps), [1, 2])
+        self.assertEqual(state.reps[2]["rep_seed"], 222)
 
     def test_validate_meta_rejects_different_n_trials(self):
         cp = Checkpoint(self.path)

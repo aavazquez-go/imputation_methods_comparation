@@ -5,10 +5,12 @@ import json
 import os
 import signal
 import socket
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
 LOCK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".experiment.lock")
+_LOCK_TOKENS = {}
 
 
 def pid_alive(pid):
@@ -34,37 +36,72 @@ def acquire_experiment_lock(path=LOCK_PATH):
                 pid = int(data["pid"])
                 host = data["host"]
             except (OSError, ValueError, TypeError, KeyError):
-                os.unlink(path)
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
                 continue
             if host == socket.gethostname() and pid_alive(pid):
                 return False, f"pid={pid} host={host}"
-            os.unlink(path)
+            # Otro proceso pudo reemplazar el lock mientras comprobábamos el PID:
+            # solo borramos si el contenido sigue siendo exactamente el que leímos.
+            try:
+                with open(path) as f:
+                    current = json.load(f)
+            except (OSError, ValueError, TypeError):
+                continue
+            if current != data:
+                continue
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
             continue
+        token = uuid.uuid4().hex
         with os.fdopen(fd, "w") as f:
             json.dump(
                 {
                     "pid": os.getpid(),
                     "host": socket.gethostname(),
                     "timestamp": datetime.now().isoformat(),
+                    "token": token,
                 },
                 f,
             )
+        _LOCK_TOKENS[path] = token
         return True, ""
     return False, "no se pudo adquirir el bloqueo tras limpiar un lockfile obsoleto"
 
 
-def release_experiment_lock(path=LOCK_PATH):
-    """Borra el lockfile si existe."""
-    if os.path.exists(path):
-        os.unlink(path)
+def release_experiment_lock(path=LOCK_PATH, token=None):
+    """Borra el lockfile solo si todavía pertenece a esta adquisición."""
+    expected = token if token is not None else _LOCK_TOKENS.get(path)
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        _LOCK_TOKENS.pop(path, None)
+        return
+    if (
+        expected is not None
+        and data.get("token") == expected
+        and data.get("pid") == os.getpid()
+        and data.get("host") == socket.gethostname()
+    ):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    _LOCK_TOKENS.pop(path, None)
 
 
 def install_lock_cleanup(path=LOCK_PATH):
     """Registra limpieza al salir y en SIGINT/SIGTERM."""
-    atexit.register(release_experiment_lock, path)
+    token = _LOCK_TOKENS.get(path)
+    atexit.register(release_experiment_lock, path, token)
 
     def _on_signal(_signum, _frame):
-        release_experiment_lock(path)
+        release_experiment_lock(path, token)
         raise SystemExit(1)
 
     signal.signal(signal.SIGINT, _on_signal)
@@ -92,7 +129,14 @@ class Checkpoint:
 
     def _append_record(self, record):
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        needs_newline = False
+        if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+            with open(self.path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                needs_newline = f.read(1) != b"\n"
         with open(self.path, "a") as f:
+            if needs_newline:
+                f.write("\n")
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
@@ -117,6 +161,16 @@ class Checkpoint:
                     except (ValueError, TypeError, KeyError):
                         continue
         return state
+
+    def reset(self):
+        """Descarta las repeticiones guardadas, conservando los metadatos."""
+        state = self.load()
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        with open(self.path, "w") as f:
+            if state.meta is not None:
+                f.write(json.dumps(state.meta, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
 
     def validate_meta(self, meta):
         stored = self.load().meta
