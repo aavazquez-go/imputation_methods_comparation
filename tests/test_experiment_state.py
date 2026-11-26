@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from experiment_state import (
     LOCK_PATH,
+    Checkpoint,
     acquire_experiment_lock,
     install_lock_cleanup,
     release_experiment_lock,
@@ -57,3 +58,63 @@ class LockTests(unittest.TestCase):
     def test_install_cleanup_registers_atexit(self, mock_register):
         install_lock_cleanup(self.path)
         mock_register.assert_called_once()
+
+
+META = {
+    "random_state": 42,
+    "n_repeats": 3,
+    "n_trials_optuna": 2,
+    "missing_rate": 0.2,
+    "test_size": 0.3,
+    "inner_cv_splits": 5,
+    "tune_methods": ["gain"],
+}
+
+
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "checkpoint.jsonl")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_empty_checkpoint_loads_empty_state(self):
+        state = Checkpoint(self.path).load()
+        self.assertIsNone(state.meta)
+        self.assertEqual(state.reps, {})
+
+    def test_append_then_load_preserves_meta_and_reps(self):
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        cp.append_rep(1, 111, {"mean": {"mse": 0.1}}, {"gain": {"epochs": 3}})
+        cp.append_rep(2, 222, {"mean": {"mse": 0.2}}, {})
+        state = Checkpoint(self.path).load()
+        self.assertEqual(state.meta, META)
+        self.assertEqual(sorted(state.reps), [1, 2])
+        self.assertEqual(state.reps[2]["rep_seed"], 222)
+        self.assertEqual(state.reps[1]["best_params"], {"gain": {"epochs": 3}})
+        self.assertIn("finished_at", state.reps[1])
+
+    def test_truncated_last_line_is_ignored(self):
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        cp.append_rep(1, 111, {"mean": {"mse": 0.1}}, {})
+        with open(self.path, "a") as f:
+            f.write('{"rep": 2, "rep_seed":')
+        state = Checkpoint(self.path).load()
+        self.assertEqual(sorted(state.reps), [1])
+
+    def test_validate_meta_rejects_different_n_trials(self):
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        with self.assertRaises(ValueError):
+            cp.validate_meta({**META, "n_trials_optuna": 20})
+
+    @patch("experiment_state.os.fsync")
+    def test_append_uses_fsync(self, mock_fsync):
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        mock_fsync.reset_mock()
+        cp.append_rep(1, 111, {}, {})
+        mock_fsync.assert_called_once()

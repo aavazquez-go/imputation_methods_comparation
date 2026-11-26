@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import socket
+from dataclasses import dataclass, field
 from datetime import datetime
 
 LOCK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".experiment.lock")
@@ -68,3 +69,77 @@ def install_lock_cleanup(path=LOCK_PATH):
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+
+
+CHECKPOINT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "imputation_experiment_optuna",
+    "checkpoint_repetitions.jsonl",
+)
+
+
+@dataclass
+class CheckpointState:
+    meta: dict | None = None
+    reps: dict[int, dict] = field(default_factory=dict)
+
+
+class Checkpoint:
+    """Checkpoint JSONL: una línea de metadatos y una por repetición completada."""
+
+    def __init__(self, path=CHECKPOINT_PATH):
+        self.path = path
+
+    def _append_record(self, record):
+        with open(self.path, "a") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def load(self):
+        state = CheckpointState()
+        if not os.path.exists(self.path):
+            return state
+        with open(self.path) as f:
+            for line in f:
+                try:
+                    record = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if state.meta is None and "random_state" in record:
+                    state.meta = record
+                elif "rep" in record:
+                    try:
+                        state.reps[int(record["rep"])] = record
+                    except (ValueError, TypeError, KeyError):
+                        continue
+        return state
+
+    def validate_meta(self, meta):
+        stored = self.load().meta
+        if stored is None:
+            self._append_record(dict(meta))
+            return
+        differing = [
+            key
+            for key in sorted(set(meta) | set(stored))
+            if meta.get(key) != stored.get(key)
+        ]
+        if differing:
+            raise ValueError(
+                "El checkpoint pertenece a otra configuración; "
+                f"difieren: {', '.join(differing)}"
+            )
+
+    def append_rep(self, rep, rep_seed, results, best_params):
+        self._append_record(
+            {
+                "rep": rep,
+                "rep_seed": rep_seed,
+                "finished_at": datetime.now().isoformat(),
+                "results": results,
+                "best_params": best_params,
+            }
+        )
