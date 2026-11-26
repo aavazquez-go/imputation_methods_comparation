@@ -1055,7 +1055,8 @@ class ImputationExperiment:
     
     def run_experiment_repeated_holdout(self, X, y=None, missing_rate=0.2, test_size=0.3,
                                        n_repeats=5, inner_cv_splits=5, n_trials_optuna=30,
-                                       tune_methods=None, metric='mse', random_state=None):
+                                       tune_methods=None, metric='mse', random_state=None,
+                                       checkpoint=None, resume=True):
         """
         Ejecuta esquema: Hold-out 70/30 repetido + 5-CV interno con Optuna (solo train).
         Para cada repetición:
@@ -1101,13 +1102,33 @@ class ImputationExperiment:
         
         # Estructura resultados
         results_by_repeat = {m: [] for m in methods_to_eval}
+
+        # Reanudación: con resume=False se descarta el checkpoint anterior
+        completed = {}
+        if checkpoint is not None:
+            if resume:
+                completed = checkpoint.load().reps
+            else:
+                checkpoint.reset()
         
         for rep in range(n_repeats):
             print(f"\n{'='*60}")
             print(f"REPETICIÓN {rep+1}/{n_repeats}")
             print(f"{'='*60}")
-            rep_seed = rng.integers(0, 10**9)
+            rep_seed = int(rng.integers(0, 10**9))
+            if (rep + 1) in completed:
+                print(f"Repetición {rep+1} ya completada en checkpoint; se omite")
+                if completed[rep + 1].get('rep_seed') != rep_seed:
+                    print(f"Aviso: la semilla guardada para la repetición {rep+1} "
+                          f"({completed[rep + 1].get('rep_seed')}) no coincide con la esperada ({rep_seed})")
+                rec_results = completed[rep + 1].get('results', {})
+                for mname in methods_to_eval:
+                    if mname in rec_results:
+                        results_by_repeat[mname].append(rec_results[mname])
+                continue
             rng_rep = np.random.default_rng(rep_seed)
+            rep_best_params = {}
+            rep_failed = False
             
             # Split 70/30
             n = X_complete.shape[0]
@@ -1149,6 +1170,7 @@ class ImputationExperiment:
                             metric=metric,
                             random_state=rep_seed
                         )
+                        rep_best_params[mname] = best_params
                         # Reentrenar con TODO train70 usando best_params
                         imputer_final = self._build_imputer_with_params(mname, best_params)
                     else:
@@ -1175,8 +1197,17 @@ class ImputationExperiment:
                     print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | MSE={res_te['mse']:.4f} MAE={res_te['mae']:.4f} R²={res_te['r2']:.4f}")
                 except Exception as e:
                     print(f"Error en {mname} rep {rep+1}: {e}")
+                    rep_failed = True
                     results_by_repeat[mname].append({'mse': np.nan, 'mae': np.nan, 'r2': np.nan})
-        
+
+            if checkpoint is not None and not rep_failed:
+                results_this_rep = {
+                    mname: results_by_repeat[mname][-1]
+                    for mname in methods_to_eval
+                    if results_by_repeat[mname]
+                }
+                checkpoint.append_rep(rep + 1, rep_seed, results_this_rep, rep_best_params)
+
         # Calcular agregados
         self.repeated_results = {
             'by_repeat': results_by_repeat,
@@ -1373,13 +1404,19 @@ class ImputationExperiment:
         return fig
 
     def _get_study(self, method_name, repeat_idx=-1):
-        """Auxiliar: recupera un study concreto de self.studies."""
+        """Auxiliar: recupera un study concreto de self.studies, o None si no está."""
+        if method_name not in self.studies or len(self.studies[method_name]) == 0:
+            print(f"Aviso: no hay study en memoria para '{method_name}'; se omite la figura")
+            return None
+        try:
+            study = self.studies[method_name][repeat_idx]
+        except (IndexError, TypeError):
+            print(f"Aviso: no hay study en memoria para '{method_name}' "
+                  f"(índice {repeat_idx}); se omite la figura")
+            return None
         if not OPTUNA_AVAILABLE:
             raise RuntimeError("Optuna no disponible.")
-        if method_name not in self.studies or len(self.studies[method_name]) == 0:
-            raise ValueError(f"No hay studies guardados para '{method_name}'. "
-                             f"El método pudo no estar en tune_methods.")
-        return self.studies[method_name][repeat_idx]
+        return study
 
     def plot_optuna_history(self, method_name, repeat_idx=-1, save_path=None):
         """
@@ -1391,7 +1428,9 @@ class ImputationExperiment:
         funciona); si no, usa fallback matplotlib construido desde study.trials.
         """
         study = self._get_study(method_name, repeat_idx)
-        
+        if study is None:
+            return None
+
         try:
             import plotly
             fig = optuna.visualization.plot_optimization_history(study)
@@ -1447,7 +1486,9 @@ class ImputationExperiment:
         Útil para decidir rangos/espacio de búsqueda en corridas futuras.
         """
         study = self._get_study(method_name, repeat_idx)
-        
+        if study is None:
+            return None
+
         try:
             importances = optuna.importance.get_param_importances(study)
             names = list(importances.keys())

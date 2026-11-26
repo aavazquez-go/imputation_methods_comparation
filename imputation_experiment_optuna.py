@@ -23,6 +23,14 @@ assert gpus, "No hay GPU visible: revisa tensorflow[and-cuda] / workaround cusol
 for g in gpus:
     tf.config.experimental.set_memory_growth(g, True)
 print("[INFO]", tf.keras.utils.get_source_inputs if False else gpus)  # o simplemente print(gpus)
+import experiment_state
+
+N_REPEATS = 5
+N_TRIALS_OPTUNA = 20
+MISSING_RATE = 0.2
+TEST_SIZE = 0.3
+INNER_CV_SPLITS = 5
+SEED = 42
 
 # Configuración de estilo visual
 plt.style.use('default')
@@ -54,7 +62,32 @@ def main():
     """
     print("Experimento 02: Hold-out 70/30 repetido + Optuna (Búsqueda solo en train)")
     print("=" * 80)
-    
+
+    tune_methods_list = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
+
+    ok, info = experiment_state.acquire_experiment_lock()
+    if not ok:
+        print(f"Ya hay un experimento ejecutándose ({info}).")
+        raise SystemExit(1)
+    experiment_state.install_lock_cleanup()
+
+    meta = {
+        'random_state': SEED,
+        'n_repeats': N_REPEATS,
+        'n_trials_optuna': N_TRIALS_OPTUNA,
+        'missing_rate': MISSING_RATE,
+        'test_size': TEST_SIZE,
+        'inner_cv_splits': INNER_CV_SPLITS,
+        'tune_methods': tune_methods_list,
+    }
+    cp = experiment_state.Checkpoint()
+    cp.validate_meta(meta)
+    completed = cp.load().reps
+    if completed:
+        pending = [i for i in range(1, N_REPEATS + 1) if i not in completed]
+        if pending:
+            print(f"Reanudando desde la repetición {pending[0]}")
+
     # Cargar el dataset
     df_path = '/home/angel/Workspace/datasets/df_encoded.csv'
     if not os.path.exists(df_path):
@@ -84,23 +117,22 @@ def main():
     print(f"Dataset: {X.shape[0]} muestras, {X.shape[1]} features")
     
     # Inicializar experimento
-    experiment = ImputationExperiment(n_folds=5, random_state=42)
-    
-    # Métodos que serán tuneados con Optuna (definido aquí para reutilizarlo en gráficos)
-    tune_methods_list = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
-    
+    experiment = ImputationExperiment(n_folds=5, random_state=SEED)
+
     try:
         # Ejecutar esquema propuesto por coautora
         results_repeated = experiment.run_experiment_repeated_holdout(
             X=X,
             y=None,
-            missing_rate=0.2,
-            test_size=0.3,           # Hold-out 70/30
-            n_repeats=10,             # Cambiar a 10/30 si tiempo lo permite
-            inner_cv_splits=5,       # 5-CV interno para búsqueda
-            n_trials_optuna=30,      # Reducido para pruebas rápidas; aumentar a 30
+            missing_rate=MISSING_RATE,
+            test_size=TEST_SIZE,     # Hold-out 70/30
+            n_repeats=N_REPEATS,
+            inner_cv_splits=INNER_CV_SPLITS,  # 5-CV interno para búsqueda
+            n_trials_optuna=N_TRIALS_OPTUNA,
             tune_methods=tune_methods_list,
-            metric='mse'
+            metric='mse',
+            random_state=SEED,
+            checkpoint=cp
         )
         
         # Generar reporte
