@@ -1400,13 +1400,19 @@ class ImputationExperiment:
         return fig
 
     def _get_study(self, method_name, repeat_idx=-1):
-        """Auxiliar: recupera un study concreto de self.studies."""
+        """Auxiliar: recupera un study concreto de self.studies, o None si no está."""
+        if method_name not in self.studies or len(self.studies[method_name]) == 0:
+            print(f"Aviso: no hay study en memoria para '{method_name}'; se omite la figura")
+            return None
+        try:
+            study = self.studies[method_name][repeat_idx]
+        except (IndexError, TypeError):
+            print(f"Aviso: no hay study en memoria para '{method_name}' "
+                  f"(índice {repeat_idx}); se omite la figura")
+            return None
         if not OPTUNA_AVAILABLE:
             raise RuntimeError("Optuna no disponible.")
-        if method_name not in self.studies or len(self.studies[method_name]) == 0:
-            raise ValueError(f"No hay studies guardados para '{method_name}'. "
-                             f"El método pudo no estar en tune_methods.")
-        return self.studies[method_name][repeat_idx]
+        return study
 
     def plot_optuna_history(self, method_name, repeat_idx=-1, save_path=None):
         """
@@ -1418,7 +1424,9 @@ class ImputationExperiment:
         funciona); si no, usa fallback matplotlib construido desde study.trials.
         """
         study = self._get_study(method_name, repeat_idx)
-        
+        if study is None:
+            return None
+
         try:
             import plotly
             fig = optuna.visualization.plot_optimization_history(study)
@@ -1474,7 +1482,9 @@ class ImputationExperiment:
         Útil para decidir rangos/espacio de búsqueda en corridas futuras.
         """
         study = self._get_study(method_name, repeat_idx)
-        
+        if study is None:
+            return None
+
         try:
             importances = optuna.importance.get_param_importances(study)
             names = list(importances.keys())

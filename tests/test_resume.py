@@ -80,3 +80,11 @@ class ResumeTests(unittest.TestCase):
         self.run_three(self.path, resume=False)
         recs = [r for r in self.read_records() if "rep" in r]
         self.assertEqual([r["rep"] for r in recs], [1, 2, 3])
+
+
+class PlotGuardTests(unittest.TestCase):
+    def test_plot_history_without_studies_returns_none(self):
+        exp = make_experiment()
+        exp.studies = {}
+        self.assertIsNone(exp.plot_optuna_history("gain", repeat_idx=-1))
+        self.assertIsNone(exp.plot_optuna_param_importances("gain", repeat_idx=-1))
