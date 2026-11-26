@@ -111,6 +111,13 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cp.validate_meta({**META, "n_trials_optuna": 20})
 
+    def test_append_creates_parent_directory(self):
+        nested = os.path.join(self.tmp.name, "resultados", "cp.jsonl")
+        cp = Checkpoint(nested)
+        cp.validate_meta(META)
+        cp.append_rep(1, 111, {}, {})
+        self.assertTrue(os.path.exists(nested))
+
     @patch("experiment_state.os.fsync")
     def test_append_uses_fsync(self, mock_fsync):
         cp = Checkpoint(self.path)
