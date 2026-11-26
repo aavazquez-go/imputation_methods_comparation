@@ -16,6 +16,14 @@ warnings.filterwarnings('ignore')
 from fancyimpute import SoftImpute
 from clases import ImputationExperiment
 
+import tensorflow as tf
+
+gpus = tf.config.list_physical_devices('GPU')
+assert gpus, "No hay GPU visible: revisa tensorflow[and-cuda] / workaround cusolver"
+for g in gpus:
+    tf.config.experimental.set_memory_growth(g, True)
+print("[INFO]", tf.keras.utils.get_source_inputs if False else gpus)  # o simplemente print(gpus)
+
 # Configuración de estilo visual
 plt.style.use('default')
 plt.rcParams['figure.figsize'] = (12, 8)
@@ -48,7 +56,7 @@ def main():
     print("=" * 80)
     
     # Cargar el dataset
-    df_path = '/media/datos/WORKSPACE/DOCTORADO/datasets/df_encoded.csv'
+    df_path = '/home/angel/Workspace/datasets/df_encoded.csv'
     if not os.path.exists(df_path):
         # Intentar rutas alternativas si existen
         alt_paths = [
@@ -69,6 +77,10 @@ def main():
     print(f"Columnas del dataframe: {df.columns}")
     
     X = df.values
+    rng_sub = np.random.default_rng(42)
+    mask = ~np.isnan(X).any(axis=1)
+    X_complete = X[mask]
+    X = X_complete[rng_sub.choice(len(X_complete), size=50000, replace=False)]
     print(f"Dataset: {X.shape[0]} muestras, {X.shape[1]} features")
     
     # Inicializar experimento
@@ -84,9 +96,9 @@ def main():
             y=None,
             missing_rate=0.2,
             test_size=0.3,           # Hold-out 70/30
-            n_repeats=5,             # Cambiar a 10/30 si tiempo lo permite
+            n_repeats=10,             # Cambiar a 10/30 si tiempo lo permite
             inner_cv_splits=5,       # 5-CV interno para búsqueda
-            n_trials_optuna=20,      # Reducido para pruebas rápidas; aumentar a 30
+            n_trials_optuna=30,      # Reducido para pruebas rápidas; aumentar a 30
             tune_methods=tune_methods_list,
             metric='mse'
         )
