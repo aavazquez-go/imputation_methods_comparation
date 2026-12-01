@@ -41,6 +41,38 @@ COLORS = {
 }
 
 
+class SafeMinMaxScaler(MinMaxScaler):
+    """MinMaxScaler robusto ante columnas constantes en el fold de entrenamiento.
+
+    Si una columna tiene rango 0 en train, MinMaxScaler usa scale_=1 y al transformar
+    test/val puede extrapolar fuera de [0,1], produciendo errores enormes en MSE.
+    Aquí forzamos esas columnas a 0 en transform/fit_transform.
+    """
+
+    def fit(self, X, y=None):
+        super().fit(X, y=y)
+        self._const_mask = np.isclose(self.data_range_, 0.0)
+        return self
+
+    def fit_transform(self, X, y=None):
+        Xs = super().fit_transform(X, y=y)
+        self._const_mask = np.isclose(self.data_range_, 0.0)
+        if np.any(self._const_mask):
+            Xs = np.array(Xs, copy=True)
+            Xs[:, self._const_mask] = 0.0
+        return Xs
+
+    def transform(self, X):
+        Xs = super().transform(X)
+        const = getattr(self, '_const_mask', None)
+        if const is None and hasattr(self, 'data_range_'):
+            const = np.isclose(self.data_range_, 0.0)
+        if const is not None and np.any(const):
+            Xs = np.array(Xs, copy=True)
+            Xs[:, const] = 0.0
+        return Xs
+
+
 # Implementación de GAIN (TensorFlow 2.x).
 #    Si TensorFlow no está disponible, se usa imputación por la media como fallback.
 try:
@@ -192,51 +224,64 @@ class SoftImputeCustom(BaseEstimator, TransformerMixin):
         self.threshold = threshold
         self.verbose = verbose
         self._col_means = None
-        
-    def fit_transform(self, X):
-        """Ajusta e imputa simultáneamente."""
+
+    def _impute(self, X):
+        """Imputa NaN manteniendo valores observados fijos."""
         X = X.astype(np.float64)
         mask = ~np.isnan(X)
-        
-        # Inicializar con medias
-        self._col_means = np.nanmean(X, axis=0)
-        X_filled = np.where(mask, X, self._col_means)
-        
+
+        means = self._col_means
+        if means is None:
+            means = np.nanmean(X, axis=0)
+        means = np.where(np.isnan(means), 0.0, means)
+
+        X_filled = np.where(mask, X, means)
+
         for iteration in range(self.max_iters):
             X_prev = X_filled.copy()
-            
+
             try:
                 # Descomposición SVD
                 U, s, Vt = np.linalg.svd(X_filled, full_matrices=False)
-                
+
                 # Soft thresholding de valores singulares
                 s_soft = np.maximum(s - self.threshold, 0)
                 X_filled = U @ np.diag(s_soft) @ Vt
-            except:
+            except Exception:
                 # Fallback si SVD falla
                 pass
-            
+
             # Restaurar valores observados originales
             X_filled[mask] = X[mask]
-            
+
             # Verificar convergencia
             diff = np.sum((X_filled - X_prev) ** 2)
             if diff < 1e-10:
                 if self.verbose:
                     print(f"SoftImpute converged at iteration {iteration}")
                 break
-        
+
+        still_nan = np.isnan(X_filled)
+        if np.any(still_nan):
+            col_idx = np.where(still_nan)[1]
+            X_filled[still_nan] = means[col_idx]
+
         return X_filled
-    
-    def fit(self, X, y=None):
-        self._col_means = np.nanmean(X, axis=0)
-        return self
-    
-    def transform(self, X):
+
+    def fit_transform(self, X, y=None):
+        """Ajusta e imputa simultáneamente."""
         X = X.astype(np.float64)
-        mask = ~np.isnan(X)
-        X_filled = np.where(mask, X, self._col_means)
-        return self.fit_transform(X_filled)
+        self._col_means = np.nanmean(X, axis=0)
+        return self._impute(X)
+
+    def fit(self, X, y=None):
+        self._col_means = np.nanmean(X.astype(np.float64), axis=0)
+        return self
+
+    def transform(self, X):
+        if self._col_means is None:
+            raise ValueError("SoftImputeCustom no está ajustado: llama a fit() o fit_transform() primero.")
+        return self._impute(X)
 
 
 # Wrapper para MissForest compatible con scikit-learn moderno
@@ -432,7 +477,7 @@ class ImputationExperiment:
             
             if is_transductive:
                 # --- Caso especial: métodos transductivos (GAIN, SoftImpute) ---
-                scaler = MinMaxScaler()
+                scaler = SafeMinMaxScaler()
                 # Ajustar el escalador SOLO con los datos de entrenamiento
                 X_train_scaled = scaler.fit_transform(X_train_fold)
                 X_val_scaled = scaler.transform(X_val_fold)
@@ -446,7 +491,7 @@ class ImputationExperiment:
             else:
                 # Crear pipeline solo con transformadores
                 pipeline = Pipeline([
-                    ('scaler', MinMaxScaler()),
+                    ('scaler', SafeMinMaxScaler()),
                     ('imputer', imputer)
                 ])
                 
@@ -981,24 +1026,31 @@ class ImputationExperiment:
                 y_val_f = y_train_ground_truth[val_idx]
                 
                 imputer_trial = self._build_imputer_with_params(method_name, params)
-                scaler = MinMaxScaler()
+                scaler = SafeMinMaxScaler()
                 
                 if is_transductive:
-                    # Ajustar scaler solo con train
+                    # Ajustar scaler solo con train para evitar fuga de información.
                     X_tr_f_s = scaler.fit_transform(X_tr_f)
-                    # Para métodos transductivos, evaluamos aplicando fit_transform sobre val
-                    # (manteniendo comportamiento coherente con evaluate_imputation_method)
                     X_val_f_s = scaler.transform(X_val_f)
                     y_val_f_s = scaler.transform(y_val_f)
                     try:
-                        X_val_imp_s = imputer_trial.fit_transform(X_val_f_s)
-                    except Exception:
+                        imputer_trial.fit(X_tr_f_s)
                         X_val_imp_s = imputer_trial.transform(X_val_f_s)
+                    except Exception:
+                        try:
+                            # Fallback para imputadores sin transform independiente.
+                            X_val_imp_s = imputer_trial.fit_transform(X_val_f_s)
+                        except Exception:
+                            X_val_imp_s = imputer_trial.transform(X_val_f_s)
                     # Métricas
                     msk = np.isnan(X_val_f)
                     if np.any(msk):
                         orig = y_val_f_s[msk]
                         impv = X_val_imp_s[msk]
+                        finite = np.isfinite(orig) & np.isfinite(impv)
+                        if not np.any(finite):
+                            continue
+                        orig, impv = orig[finite], impv[finite]
                         if metric == 'mse':
                             fold_scores.append(mean_squared_error(orig, impv))
                         elif metric == 'mae':
@@ -1010,7 +1062,7 @@ class ImputationExperiment:
                                 pass
                 else:
                     pipe = Pipeline([
-                        ('scaler', MinMaxScaler()),
+                        ('scaler', SafeMinMaxScaler()),
                         ('imputer', imputer_trial)
                     ])
                     pipe.fit(X_tr_f)
@@ -1021,6 +1073,10 @@ class ImputationExperiment:
                     if np.any(msk):
                         orig = y_val_f_s[msk]
                         impv = X_val_imp[msk]
+                        finite = np.isfinite(orig) & np.isfinite(impv)
+                        if not np.any(finite):
+                            continue
+                        orig, impv = orig[finite], impv[finite]
                         if metric == 'mse':
                             fold_scores.append(mean_squared_error(orig, impv))
                         elif metric == 'mae':
@@ -1031,9 +1087,10 @@ class ImputationExperiment:
                             except Exception:
                                 pass
             
+            fold_scores = [s for s in fold_scores if np.isfinite(s)]
             if len(fold_scores) == 0:
                 return np.inf if metric != 'r2' else -np.inf
-            score_mean = np.mean(fold_scores)
+            score_mean = float(np.mean(fold_scores))
             return score_mean if metric != 'r2' else -score_mean  # Optuna maximiza, invertimos si minimizar
         
         direction = 'maximize' if metric == 'r2' else 'minimize'
@@ -1179,7 +1236,7 @@ class ImputationExperiment:
                     
                     # Ajustar y evaluar en test30 (solo sobre NaN)
                     is_transductive = isinstance(imputer_final, (GAIN, SoftImputeCustom, MissForestWrapper))
-                    scaler_te = MinMaxScaler()
+                    scaler_te = SafeMinMaxScaler()
                     if is_transductive:
                         X_tr_m_s = scaler_te.fit_transform(X_tr_miss)
                         X_te_m_s = scaler_te.transform(X_te_miss)
@@ -1224,10 +1281,15 @@ class ImputationExperiment:
             agg = {
                 'mean_mse': np.mean(mse_list) if mse_list else np.nan,
                 'std_mse': np.std(mse_list) if mse_list else np.nan,
+                'median_mse': np.median(mse_list) if mse_list else np.nan,
+                'q1_mse': np.percentile(mse_list, 25) if mse_list else np.nan,
+                'q3_mse': np.percentile(mse_list, 75) if mse_list else np.nan,
                 'mean_mae': np.mean(mae_list) if mae_list else np.nan,
                 'std_mae': np.std(mae_list) if mae_list else np.nan,
+                'median_mae': np.median(mae_list) if mae_list else np.nan,
                 'mean_r2': np.mean(r2_list) if r2_list else np.nan,
                 'std_r2': np.std(r2_list) if r2_list else np.nan,
+                'median_r2': np.median(r2_list) if r2_list else np.nan,
             }
             self.repeated_results['aggregates'][mname] = agg
         
@@ -1244,7 +1306,7 @@ class ImputationExperiment:
           usamos fit_transform sobre test escalado tras haber sido "entrenado" conceptualmente con train.
         """
         is_transductive = isinstance(imputer_final, (GAIN, SoftImputeCustom, MissForestWrapper))
-        scaler = MinMaxScaler()
+        scaler = SafeMinMaxScaler()
         X_tr_m_s = scaler.fit_transform(X_tr_miss)
         X_te_m_s = scaler.transform(X_te_miss)
         y_te_f_s = scaler.transform(y_te_full)
@@ -1262,7 +1324,7 @@ class ImputationExperiment:
                 X_te_imp_s = imputer_final.fit_transform(X_te_m_s)
         else:
             pipe = Pipeline([
-                ('scaler', MinMaxScaler()),
+                ('scaler', SafeMinMaxScaler()),
                 ('imputer', imputer_final)
             ])
             pipe.fit(X_tr_miss)
@@ -1277,10 +1339,19 @@ class ImputationExperiment:
             return {'mse': np.nan, 'mae': np.nan, 'r2': np.nan}
         orig = y_te_f_s[msk_te]
         impv = X_te_imp_s[msk_te]
+        finite = np.isfinite(orig) & np.isfinite(impv)
+        if not np.any(finite):
+            return {'mse': np.nan, 'mae': np.nan, 'r2': np.nan}
+        orig, impv = orig[finite], impv[finite]
+        r2 = np.nan
+        try:
+            r2 = float(r2_score(orig, impv))
+        except Exception:
+            r2 = np.nan
         return {
-            'mse': mean_squared_error(orig, impv),
-            'mae': mean_absolute_error(orig, impv),
-            'r2': r2_score(orig, impv) if len(np.unique(orig)) > 1 or True else np.nan
+            'mse': float(mean_squared_error(orig, impv)),
+            'mae': float(mean_absolute_error(orig, impv)),
+            'r2': r2
         }
     
     def generate_repeated_holdout_report(self):
@@ -1296,18 +1367,29 @@ class ImputationExperiment:
                 'Método': mname,
                 'MSE Media (test)': a['mean_mse'],
                 'MSE Std (test)': a['std_mse'],
+                'MSE Mediana (test)': a.get('median_mse', np.nan),
+                'MSE Q1 (test)': a.get('q1_mse', np.nan),
+                'MSE Q3 (test)': a.get('q3_mse', np.nan),
                 'MAE Media (test)': a['mean_mae'],
                 'MAE Std (test)': a['std_mae'],
+                'MAE Mediana (test)': a.get('median_mae', np.nan),
                 'R² Media (test)': a['mean_r2'],
                 'R² Std (test)': a['std_r2'],
+                'R² Mediana (test)': a.get('median_r2', np.nan),
                 'Repeticiones': self.repeated_results['n_repeats']
             })
-        df = pd.DataFrame(rows).sort_values('MSE Media (test)')
-        print("\n" + "="*90)
+        df = pd.DataFrame(rows).sort_values('MSE Mediana (test)')
+        print("\n" + "="*100)
         print("RANKING HOLD-OUT 70/30 REPETIDO + OPTUNA (MÉTRICAS SOBRE TEST RESERVADO)")
-        print("="*90)
+        print("Ordenado por MSE mediana; se reporta media±std para referencia.")
+        print("="*100)
         for i, (_, r) in enumerate(df.iterrows(), 1):
-            print(f"{i:2d}. {r['Método']:<20} | MSE={r['MSE Media (test)']:.4f}±{r['MSE Std (test)']:.4f} | R²={r['R² Media (test)']:.4f}±{r['R² Std (test)']:.4f}")
+            print(
+                f"{i:2d}. {r['Método']:<20} | "
+                f"MSE mediana={r['MSE Mediana (test)']:.4f} [Q1={r['MSE Q1 (test)']:.4f}, Q3={r['MSE Q3 (test)']:.4f}] | "
+                f"media={r['MSE Media (test)']:.4f}±{r['MSE Std (test)']:.4f} | "
+                f"R² mediana={r['R² Mediana (test)']:.4f}"
+            )
         return df
 
     ## ------------------------------------
