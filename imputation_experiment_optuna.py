@@ -15,6 +15,14 @@ import warnings
 warnings.filterwarnings('ignore')
 from fancyimpute import SoftImpute
 from clases import ImputationExperiment
+
+import tensorflow as tf
+
+gpus = tf.config.list_physical_devices('GPU')
+assert gpus, "No hay GPU visible: revisa tensorflow[and-cuda] / workaround cusolver"
+for g in gpus:
+    tf.config.experimental.set_memory_growth(g, True)
+print("[INFO]", tf.keras.utils.get_source_inputs if False else gpus)  # o simplemente print(gpus)
 import experiment_state
 
 N_REPEATS = 5
@@ -81,7 +89,7 @@ def main():
             print(f"Reanudando desde la repetición {pending[0]}")
 
     # Cargar el dataset
-    df_path = '/media/datos/WORKSPACE/DOCTORADO/datasets/df_encoded.csv'
+    df_path = '/home/angel/Workspace/datasets/df_encoded.csv'
     if not os.path.exists(df_path):
         # Intentar rutas alternativas si existen
         alt_paths = [
@@ -102,6 +110,10 @@ def main():
     print(f"Columnas del dataframe: {df.columns}")
     
     X = df.values
+    rng_sub = np.random.default_rng(42)
+    mask = ~np.isnan(X).any(axis=1)
+    X_complete = X[mask]
+    X = X_complete[rng_sub.choice(len(X_complete), size=50000, replace=False)]
     print(f"Dataset: {X.shape[0]} muestras, {X.shape[1]} features")
     
     # Inicializar experimento
