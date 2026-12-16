@@ -9,6 +9,8 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from experiment_config import RESULT_METRICS
+
 LOCK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".experiment.lock")
 _LOCK_TOKENS = {}
 
@@ -212,12 +214,22 @@ class Checkpoint:
             )
 
     def append_rep(self, rep, rep_seed, results, best_params):
+        """Guarda una repetición con el esquema completo ``RESULT_METRICS`` (Task 8).
+
+        Las métricas ausentes se escriben como ``null`` de forma explícita: así
+        un checkpoint viejo o un escenario SME_20 sin dummies amputadas no
+        introduce un 0 silencioso en ``error_rate_categorical``.
+        """
+        normalized = {
+            method: {key: (result or {}).get(key) for key in RESULT_METRICS}
+            for method, result in results.items()
+        }
         self._append_record(
             {
                 "rep": rep,
                 "rep_seed": rep_seed,
                 "finished_at": datetime.now().isoformat(),
-                "results": results,
+                "results": normalized,
                 "best_params": best_params,
             }
         )

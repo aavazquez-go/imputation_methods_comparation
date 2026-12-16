@@ -17,8 +17,19 @@ PILOT_N_REPEATS = 1
 
 # Versión del esquema de resultados y del código: van en el meta del checkpoint
 # para que un checkpoint de otro esquema falle con un mensaje explícito.
-RESULTS_SCHEMA = "revision02-v2"
+# Task 8 amplía el esquema de 3 a 7 métricas => se invalida el de 5 reps.
+RESULTS_SCHEMA = "revision02-v3"
 CODE_VERSION = "revision02-1"
+
+# Esquema de métricas por repetición (Task 8). Fuente única: la usan
+# `_evaluate_final_holdout`, los agregados, el reporte, el boxplot, el CSV por
+# repetición y `Checkpoint.append_rep`. Un valor NaN/None significa «sin celdas
+# que medir» (p. ej. `error_rate_categorical` en SME_20, donde el mecanismo no
+# amputa dummies), NUNCA un 0 silencioso.
+RESULT_METRICS = (
+    "mse", "mae", "r2", "mae_continuous", "error_rate_categorical",
+    "fit_time", "impute_time",
+)
 
 MECHANISMS = ("MCAR", "MAR", "MNAR")
 MISSING_RATES = (0.2, 0.3, 0.4, 0.5)

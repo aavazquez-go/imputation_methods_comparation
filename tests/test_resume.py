@@ -8,7 +8,7 @@ import numpy as np
 from sklearn.impute import SimpleImputer
 
 from clases import ImputationExperiment
-from experiment_config import CODE_VERSION, RESULTS_SCHEMA
+from experiment_config import CODE_VERSION, RESULT_METRICS, RESULTS_SCHEMA
 from experiment_state import Checkpoint
 
 
@@ -59,6 +59,8 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(reps, [1, 2, 3])
         expected = list(np.random.default_rng(42).integers(0, 10**9, size=3))
         self.assertEqual([r["rep_seed"] for r in recs if "rep" in r], expected)
+        # Esquema de resultados de la Task 8 en cada repetición del checkpoint.
+        self.assertEqual(set(recs[1]["results"]["mean"]), set(RESULT_METRICS))
 
     def test_resume_skips_completed_reps_and_preserves_seed(self):
         first = self.run_three(self.path)
@@ -78,6 +80,7 @@ class ResumeTests(unittest.TestCase):
         vals = second.repeated_results["by_repeat"]["mean"]
         self.assertEqual(len(vals), 3)
         self.assertEqual([v["mse"] for v in vals[:2]], first_two_mse)
+        self.assertEqual(set(vals[0]), set(RESULT_METRICS))
 
     def test_resume_false_ignores_checkpoint(self):
         self.run_three(self.path, resume=False)

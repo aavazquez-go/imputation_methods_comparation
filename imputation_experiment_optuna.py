@@ -29,7 +29,7 @@ import experiment_config
 import experiment_state
 import missingness
 from experiment_config import (
-    INNER_CV_SPLITS, N_REPEATS, N_TRIALS_OPTUNA, SEED, TEST_SIZE,
+    INNER_CV_SPLITS, N_REPEATS, N_TRIALS_OPTUNA, RESULT_METRICS, SEED, TEST_SIZE,
 )
 
 # Configuración de estilo visual
@@ -249,16 +249,21 @@ def main(args=None):
         os.makedirs('imputation_experiment_optuna', exist_ok=True)
         results_df_rep.to_csv('imputation_experiment_optuna/results_repeated_holdout.csv', index=False)
         
-        # Guardar también por repetición
+        # Guardar también por repetición, con el esquema de 7 métricas de la
+        # Task 8 (fuente única RESULT_METRICS): lo consume export_results.py
+        # en la máquina destino. NaN = métrica sin celdas que medir (SME_20).
         by_rep_dfs = []
         for mname, vals in results_repeated['by_repeat'].items():
             df_m = pd.DataFrame(vals)
+            for metric in RESULT_METRICS:
+                if metric not in df_m:
+                    df_m[metric] = np.nan
             df_m['method'] = mname
             df_m['repeat'] = range(1, len(df_m)+1)
-            by_rep_dfs.append(df_m)
+            by_rep_dfs.append(df_m[['method', 'repeat', *RESULT_METRICS]])
         if by_rep_dfs:
             pd.concat(by_rep_dfs, ignore_index=True).to_csv(
-                'imputation_experiment_optuna/results_by_repeat.csv', 
+                'imputation_experiment_optuna/results_by_repeat.csv',
                 index=False
             )
         

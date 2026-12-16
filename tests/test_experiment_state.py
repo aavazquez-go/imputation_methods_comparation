@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from experiment_config import CODE_VERSION, RESULTS_SCHEMA
+from experiment_config import CODE_VERSION, RESULT_METRICS, RESULTS_SCHEMA
 from experiment_state import (
     LOCK_PATH,
     Checkpoint,
@@ -147,6 +147,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(state.reps[2]["rep_seed"], 222)
         self.assertEqual(state.reps[1]["best_params"], {"gain": {"epochs": 3}})
         self.assertIn("finished_at", state.reps[1])
+        # Task 8: el checkpoint normaliza cada resultado a RESULT_METRICS.
+        self.assertEqual(set(state.reps[1]["results"]["mean"]),
+                         set(RESULT_METRICS))
+        self.assertEqual(state.reps[1]["results"]["mean"]["mse"], 0.1)
+        self.assertIsNone(state.reps[1]["results"]["mean"]["error_rate_categorical"])
 
     def test_truncated_last_line_is_ignored(self):
         cp = Checkpoint(self.path)

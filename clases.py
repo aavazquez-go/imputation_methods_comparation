@@ -26,7 +26,9 @@ warnings.filterwarnings('ignore')
 
 from sklearn.linear_model import BayesianRidge
 import copy
+import time
 import missingness
+from experiment_config import RESULT_METRICS
 
 # Intentar importar Optuna
 try:
@@ -45,6 +47,11 @@ COLORS = {
     'warm_brown': '#D2B48C'    # Marrón cálido
 }
 
+# Task 8: los 3 modelos Torch tienen fit/transform separados (entrenan en
+# train y aplican en test), luego NO son transductivos. Se corrige la marca del
+# catálogo sin rehacerlo: así evaluate_imputation_method,
+# _evaluate_imputation_on_data y tune_with_optuna no abren rutas de fuga.
+# Transductivos quedan solo los que ajustan e imputan la misma matriz.
 # Catálogo de los 15 métodos de la revisión 02 (Global Constraints del plan).
 # RandomForest/Bagging con árboles = miss_forest; DAE/VAE = autoencoder;
 # mean/most_frequent plegados en mean_mode; sin median (C41).
@@ -61,15 +68,43 @@ METHOD_REGISTRY = {
     'mice':          {'family': 'iterative',  'transductive': False},
     'soft_impute':   {'family': 'matrix',     'transductive': True},
     'gain':          {'family': 'generative', 'transductive': True},
-    'autoencoder':   {'family': 'deep',       'transductive': True},
-    'transformer':   {'family': 'deep',       'transductive': True},
-    'tabnet':        {'family': 'deep',       'transductive': True},
+    'autoencoder':   {'family': 'deep',       'transductive': False},
+    'transformer':   {'family': 'deep',       'transductive': False},
+    'tabnet':        {'family': 'deep',       'transductive': False},
 }
 
 EXPECTED_METHODS = frozenset(METHOD_REGISTRY)
-# Sustituye las comprobaciones isinstance()/listas hardcodeadas repartidas por
-# evaluate_imputation_method, _evaluate_imputation_on_data, tune_with_optuna y
-# _evaluate_final_holdout. Task 8 usa este catálogo para cerrar la fuga.
+
+# Sentido de las métricas: r2 es la única en la que «mayor es mejor»;
+# el resto se minimiza (incluidos los dos tiempos).
+HIGHER_IS_BETTER = frozenset({'r2'})
+
+
+def _finite_values(values):
+    """Valores finitos de una serie con NaN/None (métricas sin celdas)."""
+    out = []
+    for v in values:
+        if v is None:
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(f):
+            out.append(f)
+    return out
+
+
+def empty_result(fit_time=np.nan, impute_time=np.nan):
+    """Resultado con el esquema completo: NaN = métrica no medible (SME_20)."""
+    result = {key: np.nan for key in RESULT_METRICS}
+    result['fit_time'] = fit_time
+    result['impute_time'] = impute_time
+    return result
+# Sustituye las antiguas comprobaciones isinstance()/listas hardcodeadas.
+# Task 8 elimina las ramas por transductividad de los caminos de evaluación
+# (todos ajustan en train y aplican en validación/test); el catálogo queda
+# como descriptor de los métodos que ajustan e imputan la misma matriz.
 TRANSDUCTIVE_METHODS = frozenset(
     name for name, spec in METHOD_REGISTRY.items() if spec['transductive']
 )
@@ -342,20 +377,24 @@ class GAIN:
         return model
 
     def fit(self, X, y=None):
-        self._fitted_X = X.copy()
+        """Ajusta el generador UNA sola vez, sobre el conjunto de entrenamiento."""
+        self.fit_transform(X)
         return self
 
     def fit_transform(self, data_x):
+        """Entrena GAIN sobre ``data_x`` y guarda el modelo para ``transform``."""
         print(f"\n----------------------------")
         print(f"GAIN - Starting fit transform")
         print(f"----------------------------")
         # data_x: numpy array with np.nan for missing entries, values expected in [0,1]
+        self.generator_ = None
+        col_means = np.nanmean(np.asarray(data_x), axis=0)
+        self._col_means_ = np.where(np.isnan(col_means), 0.0, col_means)
         if not TF_AVAILABLE:
             print('TensorFlow no está disponible. Usando imputación por la media como fallback para GAIN.')
-            col_mean = np.nanmean(data_x, axis=0)
-            return np.where(np.isnan(data_x), col_mean, data_x)
+            return np.where(np.isnan(data_x), self._col_means_, data_x)
 
-        X = data_x.copy().astype('float32')
+        X = np.asarray(data_x).copy().astype('float32')
         n, d = X.shape
         M = (~np.isnan(X)).astype('float32')
 
@@ -423,16 +462,26 @@ class GAIN:
             if (epoch + 1) % max(1, (self.epochs // 10)) == 0 or epoch == 0:
                 print(f'Epoch {epoch+1}/{self.epochs} - D_loss: {dis_loss.numpy():.4f} - G_loss: {gen_loss.numpy():.4f}')
 
-        Z_full = np.random.uniform(0, 0.01, size=(n, d)).astype('float32')
-        X_tilde_full = X_filled * M + Z_full * (1 - M)
-        G_input_full = np.concatenate([X_tilde_full, M], axis=1)
-        G_full = gen(G_input_full, training=False).numpy()
-        imputed = X.copy()
-        imputed[np.isnan(imputed)] = G_full[np.isnan(imputed)]
-        return imputed
+        self.generator_ = gen
+        return self.transform(X)
 
     def transform(self, X):
-        return self.fit_transform(X)
+        """Aplica el generador ya ajustado: NO reentrena sobre el test (C30)."""
+        if not hasattr(self, 'generator_'):
+            raise ValueError('GAIN no está ajustado: llama a fit() o fit_transform() primero.')
+        X = np.asarray(X).astype('float32')
+        M = (~np.isnan(X)).astype('float32')
+        if self.generator_ is None:
+            # Degradación sin TF: medias aprendidas en fit, nunca las del test.
+            return np.where(np.isnan(X), self._col_means_, X)
+        X_filled = np.where(np.isnan(X), 0.0, X).astype('float32')
+        Z = np.random.uniform(0, 0.01, size=X.shape).astype('float32')
+        X_tilde = X_filled * M + Z * (1 - M)
+        G_input = np.concatenate([X_tilde, M], axis=1)
+        G = self.generator_(G_input, training=False).numpy()
+        imputed = X.copy()
+        imputed[np.isnan(imputed)] = G[np.isnan(imputed)]
+        return imputed
 
 # Clase SoftImpute personalizada usando SVD
 class SoftImputeCustom(BaseEstimator, TransformerMixin):
@@ -522,33 +571,36 @@ class MissForestWrapper(BaseEstimator, TransformerMixin):
         self._imputed = None
 
     def fit_transform(self, X, y=None):
-        """Imputa usando iteración con Random Forests."""
+        """Entrena los RF por iteración y los guarda para ``transform``."""
         from sklearn.ensemble import RandomForestRegressor
-        
-        X = X.astype(np.float64)
+
+        X = np.asarray(X).astype(np.float64)
         mask = ~np.isnan(X)
-        
-        # Inicialización con medias
+
+        # Inicialización con medias del TRAIN (nunca se recalculan sobre el test)
         col_means = np.nanmean(X, axis=0)
-        X_filled = np.where(mask, X, col_means)
-        
+        self.col_means_ = np.where(np.isnan(col_means), 0.0, col_means)
+        X_filled = np.where(mask, X, self.col_means_)
+        self.models_ = []  # [(col_idx, other_cols, rf)] por iteración
+
         for iteration in range(self.max_iter):
             X_prev = X_filled.copy()
-            
+            iteration_models = []
+
             # Entrenar un modelo RF para cada columna con valores faltantes
             cols_with_nan = np.where(~mask.all(axis=0))[0]
-            
+
             for col_idx in cols_with_nan:
                 # Usar otras columnas como predictoras
                 other_cols = np.setdiff1d(np.arange(X_filled.shape[1]), [col_idx])
-                
+
                 # Datos de entrenamiento: filas donde esta columna NO es NaN
                 train_mask = mask[:, col_idx]
-                
+
                 if train_mask.sum() > 1:  # Al menos 2 observaciones
                     X_train = X_filled[train_mask][:, other_cols]
                     y_train = X[train_mask, col_idx]
-                    
+
                     # Entrenar RF
                     rf = RandomForestRegressor(
                         n_estimators=self.n_estimators,
@@ -557,25 +609,42 @@ class MissForestWrapper(BaseEstimator, TransformerMixin):
                         max_depth=10
                     )
                     rf.fit(X_train, y_train)
-                    
+                    iteration_models.append((col_idx, other_cols, rf))
+
                     # Imputar valores faltantes en esta columna
                     missing_mask = ~mask[:, col_idx]
                     if missing_mask.sum() > 0:
                         X_pred = X_filled[missing_mask][:, other_cols]
                         X_filled[missing_mask, col_idx] = rf.predict(X_pred)
-            
+
+            self.models_.append(iteration_models)
+
             # Convergencia
             diff = np.sum((X_filled - X_prev) ** 2)
             if diff < 1e-10:
                 break
-        
+
         return X_filled
 
     def fit(self, X, y=None):
+        """Ajusta los RF una sola vez, con el conjunto de entrenamiento."""
+        self.fit_transform(X)
         return self
-    
+
     def transform(self, X):
-        return self.fit_transform(X)
+        """Aplica los RF ya ajustados: NO reentrena sobre el test (C30)."""
+        if not hasattr(self, 'models_'):
+            raise ValueError('MissForestWrapper no está ajustado: llama a fit() o fit_transform() primero.')
+        X = np.asarray(X).astype(np.float64)
+        mask = ~np.isnan(X)
+        X_filled = np.where(mask, X, self.col_means_)
+        for iteration_models in self.models_:
+            for col_idx, other_cols, rf in iteration_models:
+                missing_mask = ~mask[:, col_idx]
+                if missing_mask.sum() > 0:
+                    X_pred = X_filled[missing_mask][:, other_cols]
+                    X_filled[missing_mask, col_idx] = rf.predict(X_pred)
+        return X_filled
 
 
 def column_fill_values(X):
@@ -634,7 +703,7 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
     el relleno por media/moda por columna, una DEGRADACIÓN documentada (NO es
     el método); la instalación y la GPU se verifican en destino (Task 10).
     """
-    transductive = True  # catálogo TRANSDUCTIVE_METHODS
+    transductive = False  # Task 8: fit/transform separados, sin fuga en test
     family = 'deep'
 
     def __init__(self, layers=2, theta=1.75, epochs=50,
@@ -990,47 +1059,29 @@ class ImputationExperiment:
         
         fold_results = []
 
-        # Transductividad consultada al catálogo (no hay isinstance hardcodeados)
-        transductive = is_transductive(method_name)
-        
         for fold_idx, (train_idx, val_idx) in enumerate(cv_splitter.split(X, y)):
             # X_..._fold contiene los datos CON valores faltantes
             X_train_fold, X_val_fold = X[train_idx], X[val_idx]
             # y_..._fold contiene los datos originales COMPLETOS (ground truth)
-            y_train_fold, y_val_fold = y[train_idx], y[val_idx]
-            
-            if transductive:
-                # --- Caso especial: métodos del catálogo TRANSDUCTIVE_METHODS ---
-                scaler = SafeMinMaxScaler()
-                # Ajustar el escalador SOLO con los datos de entrenamiento
-                X_train_scaled = scaler.fit_transform(X_train_fold)
-                X_val_scaled = scaler.transform(X_val_fold)
-                y_val_fold_scaled = scaler.transform(y_val_fold)
+            y_val_fold = y[val_idx]
 
-                # Aplicar imputación DIRECTAMENTE sobre los datos de validación escalados
-                import time
-                start_time = time.time()
-                X_val_imputed = imputer.fit_transform(X_val_scaled)
-                imputation_time = time.time() - start_time
-            else:
-                # Crear pipeline solo con transformadores
-                pipeline = Pipeline([
-                    ('scaler', SafeMinMaxScaler()),
-                    ('imputer', imputer)
-                ])
-                
-                import time
-                start_time = time.time()
-                # 1. Entrenar el pipeline (scaler e imputer) en los datos de entrenamiento
-                pipeline.fit(X_train_fold)
-                # 2. Aplicar la imputación a los datos de validación
-                X_val_imputed = pipeline.transform(X_val_fold)
-                imputation_time = time.time() - start_time
+            # Task 8: TODOS los métodos (incluidos los del catálogo
+            # TRANSDUCTIVE_METHODS) se ajustan en el pliegue de entrenamiento y
+            # se aplican en el de validación. Ningún fit_transform sobre la
+            # validación: era la fuga denunciada en C25/C30/C31.
+            pipeline = Pipeline([
+                ('scaler', SafeMinMaxScaler()),
+                ('imputer', imputer)
+            ])
+            start_time = time.perf_counter()
+            pipeline.fit(X_train_fold)
+            X_val_imputed = pipeline.transform(X_val_fold)
+            imputation_time = time.perf_counter() - start_time
 
-                # Escalar y_val_fold para comparación justa
-                scaler = pipeline.named_steps['scaler']
-                y_val_fold_scaled = scaler.transform(y_val_fold)
-            
+            # Escalar y_val_fold para comparación justa
+            scaler = pipeline.named_steps['scaler']
+            y_val_fold_scaled = scaler.transform(y_val_fold)
+
             # 3. Identificar qué valores fueron imputados en el set de validación
             missing_mask_val = np.isnan(X_val_fold)
             
@@ -1212,32 +1263,20 @@ class ImputationExperiment:
         Returns:
             dict con mse, mae, r2
         """
-        # Catálogo de transductividad (la instancia marca su propia familia)
-        transductive = is_transductive(imputer=imputer)
-        
         if scaler_fitted is not None:
             X_m_scaled = scaler_fitted.transform(X_missing)
             y_gt_scaled = scaler_fitted.transform(y_ground_truth)
         else:
             X_m_scaled = X_missing.copy()
             y_gt_scaled = y_ground_truth.copy()
-        
-        # Imputar
-        if transductive:
-            try:
-                X_imp_scaled = imputer.fit_transform(X_m_scaled)
-            except Exception:
-                X_imp_scaled = imputer.transform(X_m_scaled)
-        else:
-            try:
-                X_imp_scaled = imputer.transform(X_m_scaled)
-            except Exception:
-                X_imp_scaled = imputer.fit_transform(X_m_scaled)
-        
+
+        # Task 8: aplicar el imputador YA ajustado; ningún fit_transform sobre
+        # los datos evaluados (cerraba la fuga de los transductivos).
+        X_imp_scaled = imputer.transform(X_m_scaled)
+
         # Métricas solo en posiciones NaN
         missing_mask = np.isnan(X_missing)
         if not np.any(missing_mask):
-            # Si no hay NaN, devolver NaN o 0? pero no esperado
             return {'mse': np.nan, 'mae': np.nan, 'r2': np.nan}
         
         original_values = y_gt_scaled[missing_mask]
@@ -1522,7 +1561,10 @@ class ImputationExperiment:
                         inner_cv_splits=5, n_trials=30, metric='mse', random_state=None):
         """
         Realiza búsqueda de hiperparámetros con Optuna usando solo el conjunto de entrenamiento (70%).
-        Usa 5-CV interno: SOLO los folds de entrenamiento se usan para búsqueda.
+        Usa 5-CV interno: SOLO los folds de entrenamiento se usan para búsqueda;
+        el pliegue interno restante es de VALIDACIÓN, nunca de prueba (C28).
+        ``X_train_missing`` llega escalado antes de amputar (Task 8): la búsqueda
+        no reescala ni reajusta nada sobre el 30% reservado (C25, C30, C31).
         
         Args:
             method_name: Nombre del método a tunear
@@ -1555,78 +1597,40 @@ class ImputationExperiment:
             params['random_state'] = rs
             params['seed'] = rs
 
-            # Evaluar con CV interno
+            # Evaluar con CV interno. Task 8: los datos llegan escalados ANTES
+            # de amputar, así que aquí no se ajusta ningún scaler (doble
+            # escalado) y tampoco se llama a fit_transform sobre la validación.
             fold_scores = []
-            transductive = is_transductive(method_name_lower)
-            
+
             for tr_idx, val_idx in inner_cv.split(X_train_missing, y_train_ground_truth):
                 X_tr_f = X_train_missing[tr_idx]
                 X_val_f = X_train_missing[val_idx]
-                y_tr_f = y_train_ground_truth[tr_idx]
                 y_val_f = y_train_ground_truth[val_idx]
-                
+
                 imputer_trial = self._build_imputer_with_params(method_name, params)
-                scaler = SafeMinMaxScaler()
-                
-                if transductive:
-                    # Ajustar scaler solo con train para evitar fuga de información.
-                    X_tr_f_s = scaler.fit_transform(X_tr_f)
-                    X_val_f_s = scaler.transform(X_val_f)
-                    y_val_f_s = scaler.transform(y_val_f)
+                imputer_trial.fit(X_tr_f)
+                X_val_imp_s = imputer_trial.transform(X_val_f)
+
+                # Métricas del objetivo: sólo celdas amputadas de la validación.
+                msk = np.isnan(X_val_f)
+                if not np.any(msk):
+                    continue
+                orig = y_val_f[msk]
+                impv = X_val_imp_s[msk]
+                finite = np.isfinite(orig) & np.isfinite(impv)
+                if not np.any(finite):
+                    continue
+                orig, impv = orig[finite], impv[finite]
+                if metric == 'mse':
+                    fold_scores.append(mean_squared_error(orig, impv))
+                elif metric == 'mae':
+                    fold_scores.append(mean_absolute_error(orig, impv))
+                elif metric == 'r2':
                     try:
-                        imputer_trial.fit(X_tr_f_s)
-                        X_val_imp_s = imputer_trial.transform(X_val_f_s)
+                        fold_scores.append(r2_score(orig, impv))
                     except Exception:
-                        try:
-                            # Fallback para imputadores sin transform independiente.
-                            X_val_imp_s = imputer_trial.fit_transform(X_val_f_s)
-                        except Exception:
-                            X_val_imp_s = imputer_trial.transform(X_val_f_s)
-                    # Métricas
-                    msk = np.isnan(X_val_f)
-                    if np.any(msk):
-                        orig = y_val_f_s[msk]
-                        impv = X_val_imp_s[msk]
-                        finite = np.isfinite(orig) & np.isfinite(impv)
-                        if not np.any(finite):
-                            continue
-                        orig, impv = orig[finite], impv[finite]
-                        if metric == 'mse':
-                            fold_scores.append(mean_squared_error(orig, impv))
-                        elif metric == 'mae':
-                            fold_scores.append(mean_absolute_error(orig, impv))
-                        elif metric == 'r2':
-                            try:
-                                fold_scores.append(r2_score(orig, impv))
-                            except Exception:
-                                pass
-                else:
-                    pipe = Pipeline([
-                        ('scaler', SafeMinMaxScaler()),
-                        ('imputer', imputer_trial)
-                    ])
-                    pipe.fit(X_tr_f)
-                    X_val_imp = pipe.transform(X_val_f)
-                    scaler_p = pipe.named_steps['scaler']
-                    y_val_f_s = scaler_p.transform(y_val_f)
-                    msk = np.isnan(X_val_f)
-                    if np.any(msk):
-                        orig = y_val_f_s[msk]
-                        impv = X_val_imp[msk]
-                        finite = np.isfinite(orig) & np.isfinite(impv)
-                        if not np.any(finite):
-                            continue
-                        orig, impv = orig[finite], impv[finite]
-                        if metric == 'mse':
-                            fold_scores.append(mean_squared_error(orig, impv))
-                        elif metric == 'mae':
-                            fold_scores.append(mean_absolute_error(orig, impv))
-                        elif metric == 'r2':
-                            try:
-                                fold_scores.append(r2_score(orig, impv))
-                            except Exception:
-                                pass
-            
+                        pass
+
             fold_scores = [s for s in fold_scores if np.isfinite(s)]
             if len(fold_scores) == 0:
                 return np.inf if metric != 'r2' else -np.inf
@@ -1656,14 +1660,14 @@ class ImputationExperiment:
                                        checkpoint=None, resume=True,
                                        mechanism="MCAR", feature_types=None):
         """
-        Ejecuta esquema: Hold-out 70/30 repetido + 5-CV interno con Optuna (solo train).
-        Para cada repetición:
-        1. Split 70/30 aleatorio (cambia cada repetición)
-        2. Introducir missing artificial en train y test (independiente)
-        3. Con 70% hacer búsqueda de HP vía Optuna usando solo train (inner CV)
-        4. Reentrenar con TODO el 70% usando mejores HP
-        5. Evaluar en 30% test reservado (métricas solo sobre posiciones NaN) -> valor usado
-        6. Repetir n_repeats veces, promediar resultados
+        Ejecuta esquema: Hold-out 70/30 repetido + 5-CV interna con Optuna (solo train).
+        STEP_NAMES (nomenclatura de la §2.3 del paper) por repetición:
+        1. Partición 70/30 (HoldOut externo, cambia cada repetición)
+        2. Amputación controlada, tras escalar con las tuplas completas
+        3. Ajuste: búsqueda de HP con Optuna y 5-CV interna (validación) en train
+        4. Reentrenamiento con TODO train70; después no se ajusta nada
+        5. Evaluación: generalización en el 30% reservado, sólo celdas amputadas
+        6. Agregación: mediana [IQR] y media±std por métrica, ranking por métrica
         
         Args:
             X: Datos completos o con NaN (se extraen completos)
@@ -1740,11 +1744,20 @@ class ImputationExperiment:
             idx_tr, idx_te = idx[:n_tr], idx[n_tr:]
             X_tr_full = X_complete[idx_tr]
             X_te_full = X_complete[idx_te]
+
+            # Escalado ANTES de amputar (C25/C30/C31 y ruling 6→8): el scaler
+            # se ajusta sobre las tuplas COMPLETAS del entrenamiento, no sobre
+            # los valores observados tras la amputación; así las tasas de
+            # ausencia y los mecanismos MAR/MNAR/SME son comparables. No se
+            # vuelve a escalar ni en tune_with_optuna ni en el holdout final.
+            scaler = SafeMinMaxScaler()
+            X_tr_full = scaler.fit_transform(X_tr_full)
+            X_te_full = scaler.transform(X_te_full)
             y_tr_full = X_tr_full.copy()
             y_te_full = X_te_full.copy()
-            
+
             print(f"Split 70/30: train={X_tr_full.shape[0]}, test={X_te_full.shape[0]}")
-            
+
             # Crear missing artificial: mismo mecanismo y tasa en train/test,
             # generadores default_rng derivados de semillas distintas (sin
             # np.random.seed global).
@@ -1778,14 +1791,20 @@ class ImputationExperiment:
                         # Usar params por defecto (OLA_CONFIG)
                         imputer_final = self._build_imputer_with_params(mname, {})
                     
-                    # Ajustar y evaluar en test30 (solo sobre NaN)
-                    res_te = self._evaluate_final_holdout(imputer_final, X_tr_miss, X_te_miss, y_te_full)
+                    # Ajustar en train70 y APLICAR en test30 (solo sobre NaN);
+                    # el reentrenamiento es el último ajuste del protocolo.
+                    res_te = self._evaluate_final_holdout(
+                        imputer_final, X_tr_miss, X_te_miss, y_te_full,
+                        feature_types=feature_types)
                     results_by_repeat[mname].append(res_te)
-                    print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | MSE={res_te['mse']:.4f} MAE={res_te['mae']:.4f} R²={res_te['r2']:.4f}")
+                    print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | "
+                          f"MSE={res_te['mse']:.4f} MAE={res_te['mae_continuous']:.4f} "
+                          f"ErrorRate={res_te['error_rate_categorical']:.4f} R²={res_te['r2']:.4f} | "
+                          f"fit={res_te['fit_time']:.3f}s impute={res_te['impute_time']:.3f}s")
                 except Exception as e:
                     print(f"Error en {mname} rep {rep+1}: {e}")
                     rep_failed = True
-                    results_by_repeat[mname].append({'mse': np.nan, 'mae': np.nan, 'r2': np.nan})
+                    results_by_repeat[mname].append(empty_result())
 
             if checkpoint is not None and not rep_failed:
                 results_this_rep = {
@@ -1795,131 +1814,135 @@ class ImputationExperiment:
                 }
                 checkpoint.append_rep(rep + 1, rep_seed, results_this_rep, rep_best_params)
 
-        # Calcular agregados
+        # Agregación (Step 6): mediana [IQR] y media±std POR MÉTRICA sobre las
+        # repeticiones HoldOut; nunca se promedian medidas de la CV interna.
         self.repeated_results = {
             'by_repeat': results_by_repeat,
             'n_repeats': n_repeats,
-            'aggregates': {}
+            'aggregates': self.aggregate_results(results_by_repeat),
         }
-        for mname in methods_to_eval:
-            vals = results_by_repeat[mname]
-            if len(vals) == 0:
-                continue
-            mse_list = [v['mse'] for v in vals if not np.isnan(v['mse'])]
-            mae_list = [v['mae'] for v in vals if not np.isnan(v['mae'])]
-            r2_list = [v['r2'] for v in vals if not np.isnan(v['r2'])]
-            agg = {
-                'mean_mse': np.mean(mse_list) if mse_list else np.nan,
-                'std_mse': np.std(mse_list) if mse_list else np.nan,
-                'median_mse': np.median(mse_list) if mse_list else np.nan,
-                'q1_mse': np.percentile(mse_list, 25) if mse_list else np.nan,
-                'q3_mse': np.percentile(mse_list, 75) if mse_list else np.nan,
-                'mean_mae': np.mean(mae_list) if mae_list else np.nan,
-                'std_mae': np.std(mae_list) if mae_list else np.nan,
-                'median_mae': np.median(mae_list) if mae_list else np.nan,
-                'mean_r2': np.mean(r2_list) if r2_list else np.nan,
-                'std_r2': np.std(r2_list) if r2_list else np.nan,
-                'median_r2': np.median(r2_list) if r2_list else np.nan,
-            }
-            self.repeated_results['aggregates'][mname] = agg
-        
         return self.repeated_results
-    
-    def _evaluate_final_holdout(self, imputer_final, X_tr_miss, X_te_miss, y_te_full):
+
+    def aggregate_results(self, results_by_repeat=None):
+        """Mediana [Q1, Q3] y media±std de cada métrica sobre repeticiones.
+
+        Los NaN/None (p. ej. Error Rate sin dummies amputadas en SME_20) se
+        omiten; si no queda ningún valor, el agregado es NaN, nunca 0.
         """
-        Reentrena con TODO train70 y evalúa en test30.
-        - Para no transductivos (SimpleImputer, IterativeImputer): fit pipeline completo sobre train70 -> transform test30
-        - Para transductivos (catálogo TRANSDUCTIVE_METHODS): ajustar sobre train70 escalado (fit_transform) 
-          para obtener imputación consistente? luego transformar test30. 
-          Estrategia: escalar train/test con scaler ajustado en train; para transductivos aplicamos fit_transform sobre train escalado
-          y luego transformamos test escalado con el mismo imputador? Algunos transductivos no tienen transform separado puro;
-          usamos fit_transform sobre test escalado tras haber sido "entrenado" conceptualmente con train.
+        by_repeat = (results_by_repeat if results_by_repeat is not None
+                     else self.repeated_results['by_repeat'])
+        aggregates = {}
+        for mname, vals in by_repeat.items():
+            agg = {}
+            for metric in RESULT_METRICS:
+                finite = _finite_values([v.get(metric) for v in vals])
+                agg[f'median_{metric}'] = float(np.median(finite)) if finite else np.nan
+                agg[f'q1_{metric}'] = float(np.percentile(finite, 25)) if finite else np.nan
+                agg[f'q3_{metric}'] = float(np.percentile(finite, 75)) if finite else np.nan
+                agg[f'mean_{metric}'] = float(np.mean(finite)) if finite else np.nan
+                agg[f'std_{metric}'] = float(np.std(finite)) if finite else np.nan
+            aggregates[mname] = agg
+        return aggregates
+
+    def rank_per_metric(self, aggregates=None, metrics=RESULT_METRICS):
+        """Ordenación independiente por métrica (C35): ningún ranking único.
+
+        Devuelve ``{metrica: [métodos de mejor a peor]}`` usando la mediana de
+        las repeticiones; ``r2`` se ordena de mayor a menor y el resto al revés.
+        Los métodos sin mediana finita quedan fuera de esa métrica.
         """
-        transductive = is_transductive(imputer=imputer_final)
-        scaler = SafeMinMaxScaler()
-        X_tr_m_s = scaler.fit_transform(X_tr_miss)
-        X_te_m_s = scaler.transform(X_te_miss)
-        y_te_f_s = scaler.transform(y_te_full)
-        
-        if transductive:
-            # Para mantener coherencia: aplicar fit_transform sobre train escalado (refit con todo train)
-            try:
-                _ = imputer_final.fit_transform(X_tr_m_s)
-            except Exception:
-                pass
-            # Transformar test escalado
-            try:
-                X_te_imp_s = imputer_final.transform(X_te_m_s)
-            except Exception:
-                X_te_imp_s = imputer_final.fit_transform(X_te_m_s)
-        else:
-            pipe = Pipeline([
-                ('scaler', SafeMinMaxScaler()),
-                ('imputer', imputer_final)
-            ])
-            pipe.fit(X_tr_miss)
-            X_te_imp = pipe.transform(X_te_miss)
-            scaler_p = pipe.named_steps['scaler']
-            y_te_f_s = scaler_p.transform(y_te_full)
-            X_te_imp_s = X_te_imp
-            scaler = scaler_p  # no usado
-        
-        msk_te = np.isnan(X_te_miss)
-        if not np.any(msk_te):
-            return {'mse': np.nan, 'mae': np.nan, 'r2': np.nan}
-        orig = y_te_f_s[msk_te]
-        impv = X_te_imp_s[msk_te]
-        finite = np.isfinite(orig) & np.isfinite(impv)
-        if not np.any(finite):
-            return {'mse': np.nan, 'mae': np.nan, 'r2': np.nan}
-        orig, impv = orig[finite], impv[finite]
-        r2 = np.nan
-        try:
-            r2 = float(r2_score(orig, impv))
-        except Exception:
-            r2 = np.nan
+        agg = (aggregates if aggregates is not None
+               else self.repeated_results['aggregates'])
         return {
-            'mse': float(mean_squared_error(orig, impv)),
-            'mae': float(mean_absolute_error(orig, impv)),
-            'r2': r2
+            metric: sorted(
+                (m for m, a in agg.items()
+                 if _finite_values([a.get(f'median_{metric}')])),
+                key=lambda m: agg[m][f'median_{metric}'],
+                reverse=metric in HIGHER_IS_BETTER,
+            )
+            for metric in metrics
         }
+    
+    def _evaluate_final_holdout(self, imputer_final, X_tr_miss, X_te_miss, y_te_full,
+                                feature_types=None):
+        """Steps 4–5: último ajuste en train70 y APLICACIÓN en test30.
+
+        Los datos llegan escalados antes de amputar (Task 8): aquí no se ajusta
+        ningún scaler ni se reentrena sobre el test, sea o no transductivo.
+        Métricas sólo en las celdas de la máscara del 30% reservado; MAE en
+        continuas y Error Rate en dummies según ``feature_types``. Un Error Rate
+        sin dummies amputadas (SME_20) queda NaN, nunca 0.
+        """
+        X_tr = np.asarray(X_tr_miss, dtype=float)
+        X_te = np.asarray(X_te_miss, dtype=float)
+        y_te = np.asarray(y_te_full, dtype=float)
+
+        start = time.perf_counter()
+        imputer_final.fit(X_tr)
+        fit_time = time.perf_counter() - start
+        start = time.perf_counter()
+        X_te_imp = np.asarray(imputer_final.transform(X_te), dtype=float)
+        impute_time = time.perf_counter() - start
+
+        mask = np.isnan(X_te)
+        result = empty_result(fit_time, impute_time)
+        cells = mask & np.isfinite(y_te) & np.isfinite(X_te_imp)
+        if not np.any(cells):
+            return result
+        orig, impv = y_te[cells], X_te_imp[cells]
+        result['mse'] = float(mean_squared_error(orig, impv))
+        result['mae'] = float(mean_absolute_error(orig, impv))
+        try:
+            result['r2'] = float(r2_score(orig, impv))
+        except Exception:
+            result['r2'] = np.nan
+
+        types = missingness._coerce_types(
+            y_te, feature_types if feature_types is not None
+            else getattr(self, 'feature_types', None))
+        columns = np.zeros(X_te.shape[1], dtype=bool)
+        columns[list(types.numeric_indices)] = True
+        continuous = cells & columns[None, :]
+        if np.any(continuous):
+            result['mae_continuous'] = float(
+                np.mean(np.abs(y_te[continuous] - X_te_imp[continuous])))
+        dummies = cells & ~columns[None, :]
+        if np.any(dummies):
+            predicted = np.where(X_te_imp[dummies] >= 0.5, 1.0, 0.0)
+            result['error_rate_categorical'] = float(
+                np.mean(predicted != y_te[dummies]))
+        return result
     
     def generate_repeated_holdout_report(self):
+        """Step 6: mediana [IQR] y media±std por métrica, ranking por métrica.
+
+        Sin ordenación por la mediana del MSE ni ranking único (C32, C35): las
+        filas siguen el orden del catálogo y las ordenaciones se listan aparte.
         """
-        Genera reporte con resultados agregados del esquema repetido
-        """
-        if not hasattr(self, 'repeated_results'):
+        if not self.repeated_results:
             raise ValueError("Ejecuta run_experiment_repeated_holdout primero")
         agg = self.repeated_results['aggregates']
         rows = []
         for mname, a in agg.items():
-            rows.append({
-                'Método': mname,
-                'MSE Media (test)': a['mean_mse'],
-                'MSE Std (test)': a['std_mse'],
-                'MSE Mediana (test)': a.get('median_mse', np.nan),
-                'MSE Q1 (test)': a.get('q1_mse', np.nan),
-                'MSE Q3 (test)': a.get('q3_mse', np.nan),
-                'MAE Media (test)': a['mean_mae'],
-                'MAE Std (test)': a['std_mae'],
-                'MAE Mediana (test)': a.get('median_mae', np.nan),
-                'R² Media (test)': a['mean_r2'],
-                'R² Std (test)': a['std_r2'],
-                'R² Mediana (test)': a.get('median_r2', np.nan),
-                'Repeticiones': self.repeated_results['n_repeats']
-            })
-        df = pd.DataFrame(rows).sort_values('MSE Mediana (test)')
+            row = {'Método': mname,
+                   'Repeticiones': self.repeated_results['n_repeats']}
+            for metric in RESULT_METRICS:
+                row[f'{metric} Mediana (test)'] = a[f'median_{metric}']
+                row[f'{metric} Q1 (test)'] = a[f'q1_{metric}']
+                row[f'{metric} Q3 (test)'] = a[f'q3_{metric}']
+                row[f'{metric} Media (test)'] = a[f'mean_{metric}']
+                row[f'{metric} Std (test)'] = a[f'std_{metric}']
+            rows.append(row)
+        df = pd.DataFrame(rows)
         print("\n" + "="*100)
-        print("RANKING HOLD-OUT 70/30 REPETIDO + OPTUNA (MÉTRICAS SOBRE TEST RESERVADO)")
-        print("Ordenado por MSE mediana; se reporta media±std para referencia.")
+        print("AGREGADOS DEL HOLD-OUT 70/30 REPETIDO + OPTUNA (TEST RESERVADO)")
+        print("Mediana [Q1, Q3] y media±std por métrica sobre las repeticiones;")
+        print("no se promedian medidas de la CV interna. Ordenaciones por métrica:")
         print("="*100)
-        for i, (_, r) in enumerate(df.iterrows(), 1):
-            print(
-                f"{i:2d}. {r['Método']:<20} | "
-                f"MSE mediana={r['MSE Mediana (test)']:.4f} [Q1={r['MSE Q1 (test)']:.4f}, Q3={r['MSE Q3 (test)']:.4f}] | "
-                f"media={r['MSE Media (test)']:.4f}±{r['MSE Std (test)']:.4f} | "
-                f"R² mediana={r['R² Mediana (test)']:.4f}"
-            )
+        for metric, ranking in self.rank_per_metric(agg).items():
+            direction = 'mayor mejor' if metric in HIGHER_IS_BETTER else 'menor mejor'
+            print(f"  {metric} ({direction}): " +
+                  ' < '.join(ranking) if ranking else f"  {metric}: sin valores")
         return df
 
     ## ------------------------------------
@@ -1940,27 +1963,35 @@ class ImputationExperiment:
         by_repeat = self.repeated_results['by_repeat']
         methods = [m for m, v in by_repeat.items() if len(v) > 0]
         
-        fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+        # Un panel por métrica del esquema (Task 8), no 3 paneles fijos.
+        palette = [COLORS['primary'], COLORS['accent'], COLORS['light_green'],
+                   COLORS['warm_brown']]
+        ncols = 4
+        nrows = int(np.ceil(len(RESULT_METRICS) / ncols))
+        fig, axes = plt.subplots(nrows, ncols,
+                                 figsize=(5 * ncols, 5 * nrows), squeeze=False)
         fig.suptitle('Hold-out 70/30 repetido: métricas sobre TEST reservado',
                      fontsize=15, fontweight='bold', color=COLORS['primary'])
-        
-        metric_specs = [
-            ('mse', 'MSE (menor mejor)', COLORS['primary']),
-            ('mae', 'MAE (menor mejor)', COLORS['accent']),
-            ('r2',  'R² (mayor mejor)',  COLORS['light_green']),
-        ]
-        
-        for ax, (key, title, color) in zip(axes, metric_specs):
-            data = [[v[key] for v in by_repeat[m] if not np.isnan(v[key])] for m in methods]
-            bp = ax.boxplot(data, patch_artist=True, showmeans=True,
-                            meanprops=dict(marker='D', markerfacecolor='black', markersize=5))
+
+        for ax, metric in zip(axes.flat, RESULT_METRICS):
+            data = [_finite_values([v.get(metric) for v in by_repeat[m]])
+                    for m in methods]
+            # Un método sin celdas que medir (SME_20) no produce una caja vacía.
+            bp = ax.boxplot([d if d else [np.nan] for d in data],
+                            patch_artist=True, showmeans=True,
+                            meanprops=dict(marker='D', markerfacecolor='black',
+                                           markersize=5))
             ax.set_xticklabels(methods, rotation=45, ha='right')
+            color = palette[list(RESULT_METRICS).index(metric) % len(palette)]
             for patch in bp['boxes']:
                 patch.set_facecolor(color)
                 patch.set_alpha(0.6)
-            ax.set_title(title, fontweight='bold')
+            direction = 'mayor mejor' if metric in HIGHER_IS_BETTER else 'menor mejor'
+            ax.set_title(f'{metric} ({direction})', fontweight='bold')
             ax.tick_params(axis='x', rotation=45)
             ax.grid(True, alpha=0.3)
+        for ax in axes.flat[len(RESULT_METRICS):]:
+            ax.set_visible(False)
         
         plt.tight_layout()
         if save_path:
@@ -1988,7 +2019,7 @@ class ImputationExperiment:
         cmap = plt.get_cmap('tab10')
         
         for i, m in enumerate(methods):
-            vals = np.array([v[metric] for v in by_repeat[m] if not np.isnan(v[metric])])
+            vals = np.array(_finite_values([v.get(metric) for v in by_repeat[m]]))
             if len(vals) == 0:
                 continue
             reps = np.arange(1, len(vals) + 1)

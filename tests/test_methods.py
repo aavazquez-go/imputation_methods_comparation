@@ -209,7 +209,11 @@ class DeepMethodWiringTests(unittest.TestCase):
             self.assertIsInstance(imputer, cls)
             self.assertIsInstance(imputer, TorchModelImputer)
             self.assertEqual(imputer.family, name)
-            self.assertTrue(is_transductive(imputer=imputer))
+            # Task 8: fit/transform separados => NO transductivos. Antes la
+            # marca True abría rutas de fuga en evaluate_imputation_method y
+            # _evaluate_imputation_on_data (minor diferido de la Task 7).
+            self.assertFalse(is_transductive(imputer=imputer))
+            self.assertFalse(is_transductive(name))
         with self.assertRaises(NotImplementedError):
             TorchModelImputer()._build_model(import_torch_stack(), 3)
 
