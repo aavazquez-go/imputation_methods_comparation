@@ -108,11 +108,22 @@ def install_lock_cleanup(path=LOCK_PATH):
     signal.signal(signal.SIGTERM, _on_signal)
 
 
+# Ruta histórica del checkpoint de la línea base (5 reps), conservada solo por
+# compatibilidad: `main()` ya no la usa y `validate_meta` rechaza su esquema.
 CHECKPOINT_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "imputation_experiment_optuna",
     "checkpoint_repetitions.jsonl",
 )
+
+RESULTS_V2_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results_v2")
+
+
+def checkpoint_path(scenario_id, root=RESULTS_V2_DIR):
+    """Checkpoint versionado por escenario: results_v2/<id>/checkpoint_repetitions.jsonl."""
+    if not scenario_id or os.path.basename(scenario_id) != scenario_id:
+        raise ValueError(f"Id de escenario inválido para checkpoint: {scenario_id!r}")
+    return os.path.join(root, scenario_id, "checkpoint_repetitions.jsonl")
 
 
 @dataclass
@@ -177,6 +188,18 @@ class Checkpoint:
         if stored is None:
             self._append_record(dict(meta))
             return
+        # Un checkpoint de otro esquema (p. ej. la línea base de 5 reps) no se
+        # migra ni se borra: se rechaza con un mensaje explícito.
+        schema_keys = ("results_schema", "code_version")
+        if any(stored.get(key) != meta.get(key) for key in schema_keys):
+            raise ValueError(
+                "El checkpoint pertenece a otro esquema de resultados: "
+                f"se esperaba results_schema={meta.get('results_schema')!r}, "
+                f"code_version={meta.get('code_version')!r} y se encontró "
+                f"results_schema={stored.get('results_schema')!r}, "
+                f"code_version={stored.get('code_version')!r} en {self.path}. "
+                "No se reutiliza: usa un checkpoint por escenario."
+            )
         differing = [
             key
             for key in sorted(set(meta) | set(stored))

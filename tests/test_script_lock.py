@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
+import experiment_state
 import imputation_experiment_optuna as script
 
 
@@ -28,4 +29,10 @@ class ScriptLockTests(unittest.TestCase):
         self.assertEqual(kwargs["random_state"], script.SEED)
         self.assertEqual(kwargs["n_repeats"], script.N_REPEATS)
         self.assertEqual(kwargs["n_trials_optuna"], script.N_TRIALS_OPTUNA)
+        self.assertEqual(kwargs["mechanism"], "MCAR")
+        self.assertEqual(kwargs["missing_rate"], 0.2)
+        self.assertEqual(kwargs["results_schema"], script.experiment_config.RESULTS_SCHEMA)
+        self.assertEqual(kwargs["code_version"], script.experiment_config.CODE_VERSION)
+        self.assertEqual(mock_cp.call_args.args[0],
+                         experiment_state.checkpoint_path("MCAR_20"))
         self.assertEqual(kwargs["tune_methods"], ["miss_forest", "mice_hgb", "soft_impute", "gain"])

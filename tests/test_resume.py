@@ -8,6 +8,7 @@ import numpy as np
 from sklearn.impute import SimpleImputer
 
 from clases import ImputationExperiment
+from experiment_config import CODE_VERSION, RESULTS_SCHEMA
 from experiment_state import Checkpoint
 
 
@@ -23,8 +24,9 @@ def tiny_X():
 
 META = {
     "random_state": 42, "n_repeats": 3, "n_trials_optuna": 2,
-    "missing_rate": 0.2, "test_size": 0.3, "inner_cv_splits": 5,
-    "tune_methods": [],
+    "mechanism": "MCAR", "missing_rate": 0.2, "test_size": 0.3,
+    "inner_cv_splits": 5, "tune_methods": [],
+    "results_schema": RESULTS_SCHEMA, "code_version": CODE_VERSION,
 }
 
 

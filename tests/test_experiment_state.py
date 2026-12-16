@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from experiment_config import CODE_VERSION, RESULTS_SCHEMA
 from experiment_state import (
     LOCK_PATH,
     Checkpoint,
@@ -112,10 +113,13 @@ META = {
     "random_state": 42,
     "n_repeats": 3,
     "n_trials_optuna": 2,
+    "mechanism": "MCAR",
     "missing_rate": 0.2,
     "test_size": 0.3,
     "inner_cv_splits": 5,
     "tune_methods": ["gain"],
+    "results_schema": RESULTS_SCHEMA,
+    "code_version": CODE_VERSION,
 }
 
 
@@ -169,6 +173,26 @@ class CheckpointTests(unittest.TestCase):
         cp.validate_meta(META)
         with self.assertRaises(ValueError):
             cp.validate_meta({**META, "n_trials_optuna": 20})
+
+    def test_validate_meta_rejects_foreign_schema(self):
+        # Un checkpoint de la línea base (sin results_schema/code_version) no se migra.
+        legacy = {
+            "random_state": 42,
+            "n_repeats": 5,
+            "n_trials_optuna": 20,
+            "missing_rate": 0.2,
+            "test_size": 0.3,
+            "inner_cv_splits": 5,
+            "tune_methods": ["miss_forest", "mice_hgb", "soft_impute", "gain"],
+        }
+        cp = Checkpoint(self.path)
+        cp.validate_meta(legacy)
+        with self.assertRaisesRegex(ValueError, "otro esquema"):
+            cp.validate_meta(META)
+        with self.assertRaisesRegex(ValueError, "otro esquema"):
+            cp.validate_meta({**META, "results_schema": "otro-esquema"})
+        # Ni se borra ni se migra silenciosamente el checkpoint ajeno.
+        self.assertEqual(Checkpoint(self.path).load().meta, legacy)
 
     def test_append_creates_parent_directory(self):
         nested = os.path.join(self.tmp.name, "resultados", "cp.jsonl")

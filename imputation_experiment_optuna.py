@@ -25,14 +25,11 @@ if gpus:
     print("[INFO]", gpus)
 else:
     print("[AVISO] No hay GPU visible; el script puede continuar con TensorFlow en CPU.")
+import experiment_config
 import experiment_state
-
-N_REPEATS = 5
-N_TRIALS_OPTUNA = 20
-MISSING_RATE = 0.2
-TEST_SIZE = 0.3
-INNER_CV_SPLITS = 5
-SEED = 42
+from experiment_config import (
+    INNER_CV_SPLITS, N_REPEATS, N_TRIALS_OPTUNA, SEED, TEST_SIZE,
+)
 
 # Configuración de estilo visual
 plt.style.use('default')
@@ -56,14 +53,55 @@ COLORS = {
 print("✓ Todas las librerías importadas correctamente")
 
 
-def main():
+def run_smoke():
+    """Una repetición sintética 200x6: sin dataset real, GPU, lock ni checkpoint."""
+    print("[SMOKE] 1 repetición sobre datos sintéticos 200x6 "
+          "(sin dataset real, GPU, lock ni checkpoint)")
+    X = np.random.default_rng(SEED).normal(size=(200, 6))
+    experiment = ImputationExperiment(n_folds=INNER_CV_SPLITS, random_state=SEED)
+    experiment.imputation_methods = {"mean": SimpleImputer(strategy="mean")}
+    results_repeated = experiment.run_experiment_repeated_holdout(
+        X=X,
+        y=None,
+        missing_rate=experiment_config.MISSING_RATES[0],
+        test_size=TEST_SIZE,
+        n_repeats=1,
+        inner_cv_splits=INNER_CV_SPLITS,
+        n_trials_optuna=N_TRIALS_OPTUNA,
+        tune_methods=[],
+        metric='mse',
+        random_state=SEED,
+        checkpoint=None,
+        resume=False,
+    )
+    report = experiment.generate_repeated_holdout_report()
+    print("[SMOKE] OK: 1 repetición completada sin escribir resultados.")
+    return experiment, results_repeated, report
+
+
+def main(args=None):
     """
     Ejemplo de uso del nuevo esquema: Hold-out 70/30 repetido + Inner 5-CV + Optuna.
-    
+
     NO modifica el experimento original. Usa la nueva funcionalidad añadida a ImputationExperiment.
     """
+    args = args if args is not None else experiment_config.parse_args([])
+    if args.dry_run:
+        experiment_config.print_scenarios()
+        return None, None, None
+    if args.smoke:
+        return run_smoke()
+
+    scenario = experiment_config.get_scenario(args.scenario)
+    mechanism = scenario['mechanism']
+    missing_rate = scenario['missing_rate']
+    n_repeats = args.n_repeats
     print("Experimento 02: Hold-out 70/30 repetido + Optuna (Búsqueda solo en train)")
     print("=" * 80)
+    print(f"Escenario {scenario['id']}: mechanism={mechanism}, "
+          f"missing_rate={missing_rate}, n_repeats={n_repeats}, "
+          f"results_schema={experiment_config.RESULTS_SCHEMA}, "
+          f"code_version={experiment_config.CODE_VERSION}")
 
     tune_methods_list = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
 
@@ -75,18 +113,21 @@ def main():
 
     meta = {
         'random_state': SEED,
-        'n_repeats': N_REPEATS,
+        'n_repeats': n_repeats,
         'n_trials_optuna': N_TRIALS_OPTUNA,
-        'missing_rate': MISSING_RATE,
+        'mechanism': mechanism,
+        'missing_rate': missing_rate,
         'test_size': TEST_SIZE,
         'inner_cv_splits': INNER_CV_SPLITS,
         'tune_methods': tune_methods_list,
+        'results_schema': experiment_config.RESULTS_SCHEMA,
+        'code_version': experiment_config.CODE_VERSION,
     }
-    cp = experiment_state.Checkpoint()
+    cp = experiment_state.Checkpoint(experiment_state.checkpoint_path(scenario['id']))
     cp.validate_meta(meta)
-    completed = cp.load().reps
+    completed = cp.load().reps if args.resume else {}
     if completed:
-        pending = [i for i in range(1, N_REPEATS + 1) if i not in completed]
+        pending = [i for i in range(1, n_repeats + 1) if i not in completed]
         if pending:
             print(f"Reanudando desde la repetición {pending[0]}")
 
@@ -124,18 +165,21 @@ def main():
 
     try:
         # Ejecutar esquema propuesto por coautora
+        # Task 6 enganchará ampute(X, mechanism, rate, ...) en este flujo;
+        # `mechanism` ya viene del escenario y queda registrado en `meta`.
         results_repeated = experiment.run_experiment_repeated_holdout(
             X=X,
             y=None,
-            missing_rate=MISSING_RATE,
+            missing_rate=missing_rate,
             test_size=TEST_SIZE,     # Hold-out 70/30
-            n_repeats=N_REPEATS,
+            n_repeats=n_repeats,
             inner_cv_splits=INNER_CV_SPLITS,  # 5-CV interno para búsqueda
             n_trials_optuna=N_TRIALS_OPTUNA,
             tune_methods=tune_methods_list,
             metric='mse',
             random_state=SEED,
-            checkpoint=cp
+            checkpoint=cp,
+            resume=args.resume,
         )
         
         # Generar reporte
@@ -209,4 +253,4 @@ def main():
 
 
 if __name__ == "__main__":
-    exp, res_rep, df_rep = main()
+    exp, res_rep, df_rep = main(experiment_config.parse_args())
