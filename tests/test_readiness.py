@@ -123,6 +123,8 @@ class ReadinessTests(unittest.TestCase):
             ".experiment.lock", "codecarbon", "NVML", "*.pdf", "revision02-v3",
             "/tmp/opencode/piloto_MCAR_20_5reps", "difieren: n_repeats",
             "SCENARIOS_BY_ID", "reps=10",
+            "diagnose_partition3.py --smoke", "docs/analisis_particion_atipica.md",
+            "654571518", "forzar que no ocurra",
         )
         for token in required:
             self.assertIn(token, guide, f"falta {token!r} en la guía")

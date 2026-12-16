@@ -85,6 +85,7 @@ Desde la raíz del clon, con el entorno listo:
 .venv/bin/python -m unittest discover -s tests -v   # suite OK
 .venv/bin/python imputation_experiment_optuna.py --dry-run   # lista los 13 escenarios y sale 0
 .venv/bin/python imputation_experiment_optuna.py --smoke    # 1 repetición sintética 200x6
+.venv/bin/python diagnose_partition3.py --smoke            # diagnóstico sintético 200x6
 .venv/bin/python verify_baseline.py
 .venv/bin/python test_gpu.py
 ```
@@ -94,6 +95,9 @@ Desde la raíz del clon, con el entorno listo:
   GPU, lock, checkpoint ni resultados.
 - `--smoke` ejecuta 1 repetición sintética con `mean` sobre datos 200x6: sin
   dataset real, GPU, lock ni checkpoint.
+- `diagnose_partition3.py --smoke` reproduce el diagnóstico sobre datos
+  sintéticos 200x6 (incluida una columna de rango degenerado), sin dataset
+  real, GPU, resultados ni escritura del informe del paper.
 - `test_gpu.py` es la comprobación de TensorFlow en `/GPU:0`.
 - Ninguna de estas comprobaciones debe dejar `results_v2/` con resultados,
   `.experiment.lock` ni `emissions.csv`.
@@ -117,6 +121,7 @@ Desde la raíz del clon, con el entorno listo:
    para que la corrida definitiva empiece con un checkpoint limpio:
 
    ```bash
+   mkdir -p /tmp/opencode
    mv results_v2/MCAR_20 /tmp/opencode/piloto_MCAR_20_5reps
    ```
 
@@ -134,6 +139,12 @@ Desde la raíz del clon, con el entorno listo:
    `MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 MNAR_20 MNAR_30 MNAR_40 MNAR_50`.
 3. **El mecanismo SME al final**: `SME_20` (regla `SME_RULE` en el `meta` del
    checkpoint; `error_rate_categorical` puede ser NaN/`null` por diseño).
+4. **Diagnóstico de la repetición atípica 3** (`C43`/`C46`), DESPUÉS de los
+   escenarios y ANTES de la exportación: sección 6. Usa la semilla exacta
+   `654571518` sobre `MCAR_20` y actualiza
+   `docs/analisis_particion_atipica.md` del paper. No lanza experimentos ni
+   cambia `main.tex`; la decisión «forzar que no ocurra» / «30 repeticiones»
+   se toma con la revisora tras ver los datos.
 
 `N_REPEATS=30` es el valor por defecto de la CLI (30 repeticiones HoldOut
 70/30 que exigen `main.tex` y `C46`); `--n-repeats N` lo sobreescribe. Las
@@ -246,7 +257,45 @@ ni en el CSV. `energy_kwh` = NaN cuando `codecarbon` no tiene NVML;
 
 ---
 
-## 6. Generar el CSV del paper y copiar resultados/figuras
+## 6. Diagnóstico de la repetición atípica 3 (`C43`, `C46`)
+
+Paso obligatorio **después de los escenarios y antes de la exportación**
+(sección 7). **Desde la raíz del clon**, con el entorno y el dataset listos.
+El hallazgo queda en `docs/analisis_particion_atipica.md` del
+repo del paper, **no** en el discurso del artículo (`C11`, `C44`, `C49`):
+`main.tex`, tablas y figuras no se tocan aquí.
+
+```bash
+PAPER=/ruta/al/repo-del-paper
+.venv/bin/python diagnose_partition3.py --paper "$PAPER"
+```
+
+El script SÓLO LEE `datasets/df_encoded.csv`, la línea base archivada y los
+checkpoints ya existentes en `results_v2/` (comprueba antes sus hashes con
+`verify_baseline.py`, sección 1). Reproduce la partición de la repetición 3 con
+la semilla exacta `654571518` usando las MISMAS funciones de producción
+(`stratified_sample_indices`, `SafeMinMaxScaler`, escalado ANTES de amputar de
+la Task 8 y `missingness.ampute` con `seed + 12345` en test); caracteriza la
+distribución de variables amputadas frente a las demás repeticiones de
+`default_rng(42)`; comprueba si hubo extrapolación en columnas de rango
+degenerado (`C43`); y vuelca las métricas por método reales en el bloque
+`D1`–`D5` del informe. Reescribe ÚNICAMENTE el bloque entre
+`<!-- INICIO DIAGNOSTICO -->` y `<!-- FIN DIAGNOSTICO -->`: la decisión `C46`
+(«forzar que no ocurra» o «30 repeticiones») y los campos `PENDIENTE` se
+rellenan con la revisora tras ver los datos en esta máquina. Es idempotente y
+no crea `results_v2/`, `.experiment.lock` ni `emissions.csv`; no ejecuta
+experimentos, no inventa métricas y no modifica cifras ni figuras.
+
+Si `results_v2/MCAR_20/checkpoint_repetitions.jsonl` aún no existe, avisa con
+`[AVISO]` y deja `D4` como PENDIENTE en lugar de fabricar resultados. Para
+otras rutas: `--dataset`, `--input`, `--baseline`, `--scenario`,
+`--n-repeats` y `--report` (o `PAPER` en el entorno). La comprobación local sin
+dataset real, GPU ni resultados es
+`.venv/bin/python diagnose_partition3.py --smoke` (sección 2).
+
+---
+
+## 7. Generar el CSV del paper y copiar resultados/figuras
 
 `export_results.py` SOLO LEE los checkpoints y escribe el CSV que se le indique
 en `--output`; es idempotente (repetirlo produce el mismo fichero) y omite con
@@ -307,7 +356,7 @@ por un placeholder.
 
 ---
 
-## 7. Resolución de problemas
+## 8. Resolución de problemas
 
 | Síntoma | Causa y acción |
 |---|---|
@@ -318,5 +367,6 @@ por un placeholder.
 | `[DEGRADACIÓN] codecarbon sin NVML/GPU o incompatible` | `codecarbon`/NVML no arranca: `runtime_s` se mide siempre con `perf_counter`, `energy_kwh` queda NaN/celda vacía (jamás 0) en `efficiency` y en el CSV. El aviso se emite **una sola vez por proceso**. Comprueba `nvidia-smi` y `.venv/bin/python -c "import codecarbon"`. No aborta la corrida. |
 | Figuras `.pdf` no versionadas / `latexmk` falla por `images/metodologia.pdf` | `*.pdf` está en el `.gitignore` del paper: la figura real no viaja con git. Cópiala desde el checkout `main` (no un placeholder) y usa `git add -f` si debe versionarse. Para exportar figuras plotly/Optuna a `.pdf` hace falta `kaleido==1.5.0`. |
 | `sha256sum` distinto o `[AVISO] No se encontró datasets/df_encoded.csv` | Dataset equivocado o mal copiado: vuelve a copiar `df_encoded.csv` a `datasets/` y compara el hash de la sección 1. El checkpoint valida metadatos, NO hashes del dataset. |
+| `FALLO: no se encontró .../df_encoded.csv` o `FALLO al actualizar el informe` de `diagnose_partition3.py` | El diagnóstico (sección 6) necesita el dataset real y la PLANTILLA `docs/analisis_particion_atipica.md` con sus dos marcadores en `$PAPER`. Comprueba `--paper`/`--report`, que el fichero esté en el repo del paper (¡`docs/` está ignorado: `git add -f`!) y que no se hayan borrado `<!-- INICIO DIAGNOSTICO -->` / `<!-- FIN DIAGNOSTICO -->`. Con `--smoke` no hace falta nada de eso. |
 | Piloto > 8 h/rep | Mueve el piloto fuera de `results_v2/` (sección 3), aplica el recorte del ruling con el bucle de la sección 4 (`--n-repeats 10` salvo `SME_20` con 30) y documéntalo en `experiment.log` y en el informe de cierre. **No creas que costará ≈14 h**: con `h > 8` h/rep observadas, 150 reps son >1200 h ≈50 días; véase la aritmética con `S` observado en `docs/presupuesto_computacional.md` (§5). El recorte reduce el coste un 62 % pero no hace viable la corrida por sí solo: acuerda un recorte adicional o una máquina más rápida con la revisora. No reduzcas métodos, muestra ni mecanismos por tu cuenta. |
 | `results_repeated_holdout.csv` / `results_by_repeat.csv` sobreescritos | Esas dos rutas son compartidas por todos los escenarios: cópialas a `results_v2/<id>/` justo después de cada escenario (sección 5). El checkpoint SÍ es por escenario, así que `--resume` no mezcla resultados. |
