@@ -27,6 +27,7 @@ else:
     print("[AVISO] No hay GPU visible; el script puede continuar con TensorFlow en CPU.")
 import experiment_config
 import experiment_state
+import missingness
 from experiment_config import (
     INNER_CV_SPLITS, N_REPEATS, N_TRIALS_OPTUNA, SEED, TEST_SIZE,
 )
@@ -79,6 +80,27 @@ def run_smoke():
     return experiment, results_repeated, report
 
 
+def build_meta(scenario, n_repeats, tune_methods=None):
+    """Meta del checkpoint; el escenario SME expone además su regla de ausencia."""
+    if tune_methods is None:
+        tune_methods = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
+    meta = {
+        'random_state': SEED,
+        'n_repeats': n_repeats,
+        'n_trials_optuna': N_TRIALS_OPTUNA,
+        'mechanism': scenario['mechanism'],
+        'missing_rate': scenario['missing_rate'],
+        'test_size': TEST_SIZE,
+        'inner_cv_splits': INNER_CV_SPLITS,
+        'tune_methods': tune_methods,
+        'results_schema': experiment_config.RESULTS_SCHEMA,
+        'code_version': experiment_config.CODE_VERSION,
+    }
+    if scenario['mechanism'] == experiment_config.SME_MECHANISM:
+        meta['sme_rule'] = missingness.SME_RULE
+    return meta
+
+
 def main(args=None):
     """
     Ejemplo de uso del nuevo esquema: Hold-out 70/30 repetido + Inner 5-CV + Optuna.
@@ -104,6 +126,9 @@ def main(args=None):
           f"code_version={experiment_config.CODE_VERSION}")
 
     tune_methods_list = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
+    if mechanism == experiment_config.SME_MECHANISM:
+        print(f"Regla SME: {missingness.SME_RULE['score']}")
+        print(f"Covariantes SME: {missingness.SME_RULE['covariates']}")
 
     ok, info = experiment_state.acquire_experiment_lock()
     if not ok:
@@ -111,18 +136,7 @@ def main(args=None):
         raise SystemExit(1)
     experiment_state.install_lock_cleanup()
 
-    meta = {
-        'random_state': SEED,
-        'n_repeats': n_repeats,
-        'n_trials_optuna': N_TRIALS_OPTUNA,
-        'mechanism': mechanism,
-        'missing_rate': missing_rate,
-        'test_size': TEST_SIZE,
-        'inner_cv_splits': INNER_CV_SPLITS,
-        'tune_methods': tune_methods_list,
-        'results_schema': experiment_config.RESULTS_SCHEMA,
-        'code_version': experiment_config.CODE_VERSION,
-    }
+    meta = build_meta(scenario, n_repeats, tune_methods_list)
     cp = experiment_state.Checkpoint(experiment_state.checkpoint_path(scenario['id']))
     cp.validate_meta(meta)
     completed = cp.load().reps if args.resume else {}
@@ -151,7 +165,12 @@ def main(args=None):
     
     df = pd.read_csv(df_path)
     print(f"Columnas del dataframe: {df.columns}")
-    
+
+    # Conservar nombres/tipos (33 numéricas N*/F* + 24 dummies) en lugar de
+    # perderlos con df.values: `ampute` y Task 8 los necesitan.
+    feature_types = missingness.FeatureTypes.from_columns(df.columns)
+    print(f"Tipos de columna: {sum(k == 'numeric' for k in feature_types.kinds)} "
+          f"numéricas, {sum(k == 'dummy' for k in feature_types.kinds)} dummies")
     X = df.values
     rng_sub = np.random.default_rng(42)
     mask = ~np.isnan(X).any(axis=1)
@@ -164,9 +183,8 @@ def main(args=None):
     experiment = ImputationExperiment(n_folds=5, random_state=SEED)
 
     try:
-        # Ejecutar esquema propuesto por coautora
-        # Task 6 enganchará ampute(X, mechanism, rate, ...) en este flujo;
-        # `mechanism` ya viene del escenario y queda registrado en `meta`.
+        # Esquema propuesto por coautora: el mecanismo del escenario se aplica
+        # en clases.py vía missingness.ampute (máscaras train/test independientes).
         results_repeated = experiment.run_experiment_repeated_holdout(
             X=X,
             y=None,
@@ -180,6 +198,8 @@ def main(args=None):
             random_state=SEED,
             checkpoint=cp,
             resume=args.resume,
+            mechanism=mechanism,
+            feature_types=feature_types,
         )
         
         # Generar reporte

@@ -22,6 +22,7 @@ warnings.filterwarnings('ignore')
 
 from sklearn.linear_model import BayesianRidge
 import copy
+import missingness
 
 # Intentar importar Optuna
 try:
@@ -435,20 +436,15 @@ class ImputationExperiment:
         print(f"ImputationExperiment:setup_imputers - Configurados {len(self.imputation_methods)} métodos de imputación")
         print(f"ImputationExperiment:setup_imputers - Listado de metodos de imputación:{list(self.imputation_methods.keys())}")
         
-    def create_dataset_with_missingness(self, X, y, missing_rate=0.2):
-        """
-        Crea un dataset con valores faltantes para simular el problema real.
-        """
+    def create_dataset_with_missingness(self, X, y=None, missing_rate=0.2,
+                                        mechanism="MCAR", seed=None,
+                                        feature_types=None):
+        """Crea un dataset con valores faltantes delegando en ``missingness.ampute``."""
         print("ImputationExperiment:create_dataset_with_missingness - Starting process create_dataset_with_missingness")
-        
-        np.random.seed(self.random_state)
-        X_missing = X.copy()
-        missing_mask = np.random.random(X.shape) < missing_rate
-        
-        # Introducir valores faltantes
-        X_missing[missing_mask] = np.nan
-        
-        return X_missing, missing_mask
+        return missingness.ampute(
+            X, mechanism, missing_rate,
+            self.random_state if seed is None else seed, feature_types
+        )
     
     def evaluate_imputation_method(self, X, y, method_name, imputer, cv_splitter):
         """
@@ -686,7 +682,8 @@ class ImputationExperiment:
     ## ------------------------------------
     ## 2. Métodos de Evaluación y Ejecución
     ## ------------------------------------
-    def run_experiment(self, X, y = None, missing_rate=0.2, complete_sample_frac=0.3):
+    def run_experiment(self, X, y = None, missing_rate=0.2, complete_sample_frac=0.3,
+                       mechanism="MCAR", feature_types=None):
         """
         Ejecuta el experimento completo de comparación de métodos de imputación.
         
@@ -695,7 +692,10 @@ class ImputationExperiment:
             y (np.ndarray, optional): Etiquetas o ground truth. Si None, se usa copia de X.
             missing_rate (float): Proporción de valores a enmascarar artificialmente [0, 1].
             complete_sample_frac (float): Fracción de registros completos a usar para el experimento (e.g. 0.3 = 30%).
+            mechanism (str): MCAR, MAR, MNAR o SME (esquemas del OLA §2.3 + PYME).
+            feature_types (missingness.FeatureTypes): nombres/tipos de las columnas.
         """
+        self.feature_types = feature_types
         print(f"ImputationExperiment:run_experiment - Running experiment ")
         print("ImputationExperiment:run_experiment - Iniciando experimento de imputación con validación cruzada")
         # print("=" * 60)
@@ -736,7 +736,8 @@ class ImputationExperiment:
         
         # 4. Introducir artificialmente valores faltantes en la submuestra
         X_missing, missing_mask = self.create_dataset_with_missingness(
-            X_sampled, y_sampled, missing_rate
+            X_sampled, y_sampled, missing_rate,
+            mechanism=mechanism, feature_types=feature_types
         )
         
         print(f"ImputationExperiment:run_experiment - Dataset creado con {missing_rate*100:.1f}% de valores faltantes")
@@ -1113,7 +1114,8 @@ class ImputationExperiment:
     def run_experiment_repeated_holdout(self, X, y=None, missing_rate=0.2, test_size=0.3,
                                        n_repeats=5, inner_cv_splits=5, n_trials_optuna=30,
                                        tune_methods=None, metric='mse', random_state=None,
-                                       checkpoint=None, resume=True):
+                                       checkpoint=None, resume=True,
+                                       mechanism="MCAR", feature_types=None):
         """
         Ejecuta esquema: Hold-out 70/30 repetido + 5-CV interno con Optuna (solo train).
         Para cada repetición:
@@ -1135,6 +1137,8 @@ class ImputationExperiment:
             tune_methods: Lista de métodos a tunear. Si None, tunear ['miss_forest', 'mice_hgb', 'gain', 'soft_impute']
             metric: Métrica objetivo para Optuna ('mse','mae','r2')
             random_state: Semilla base
+            mechanism: MCAR, MAR, MNAR o SME (esquemas del OLA §2.3 + PYME)
+            feature_types: nombres/tipos de columna (``missingness.FeatureTypes``)
         
         Returns:
             dict con resultados por repetición y agregados
@@ -1145,6 +1149,8 @@ class ImputationExperiment:
         
         rs_base = random_state if random_state is not None else self.random_state
         rng = np.random.default_rng(rs_base)
+        # Conservado para Task 8 (MAE por tipo / Error Rate en categóricas).
+        self.feature_types = feature_types
         
         # Extraer completos
         X_complete = self._select_not_missing_values_tuples(X)
@@ -1200,16 +1206,15 @@ class ImputationExperiment:
             
             print(f"Split 70/30: train={X_tr_full.shape[0]}, test={X_te_full.shape[0]}")
             
-            # Crear missing artificial
-            np.random.seed(rep_seed)
-            X_tr_miss = X_tr_full.copy()
-            msk_tr = np.random.random(X_tr_miss.shape) < missing_rate
-            X_tr_miss[msk_tr] = np.nan
-            
-            np.random.seed(rep_seed + 12345)
-            X_te_miss = X_te_full.copy()
-            msk_te = np.random.random(X_te_miss.shape) < missing_rate
-            X_te_miss[msk_te] = np.nan
+            # Crear missing artificial: mismo mecanismo y tasa en train/test,
+            # generadores default_rng derivados de semillas distintas (sin
+            # np.random.seed global).
+            X_tr_miss, msk_tr = missingness.ampute(
+                X_tr_full, mechanism, missing_rate, rep_seed, feature_types
+            )
+            X_te_miss, msk_te = missingness.ampute(
+                X_te_full, mechanism, missing_rate, rep_seed + 12345, feature_types
+            )
             
             print(f"Missing: train={np.sum(np.isnan(X_tr_miss))}, test={np.sum(np.isnan(X_te_miss))}")
             
