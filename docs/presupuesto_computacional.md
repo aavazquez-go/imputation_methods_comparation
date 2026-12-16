@@ -40,15 +40,15 @@ Modelo transparente, no una promesa: con 39 h / (5 × 407) ≈ **1,15 min por aj
 | Con aceleración ×5 | 113 / 5 | ≈23 h ≈1 día |
 | Sobremedida de `codecarbon` | 13 × 30 × 15 = 5850 arranques de tracker, ≈1 s cada uno | ≈1,6 h (≈4 %) |
 
-La estimación de destino se obtiene escalando la línea base por (i) supresión de los 400 ajustes de Optuna por repetición, (ii) 15 métodos en vez de 7, (iii) 390 repeticiones en vez de 5 y (iv) el factor de aceleración `S` medido en el piloto: **≈113 h / S**. El piloto sustituye `S` por un valor observado; hasta entonces ×3 es la hipótesis de planificación. El coste de `analysis.measure_energy` se añade aparte y no se usa para justificar recortes.
+La estimación de destino se obtiene escalando la línea base por (i) supresión de los 400 ajustes de Optuna por repetición, (ii) 15 métodos en vez de 7, (iii) 390 repeticiones en vez de 5 y (iv) el factor de aceleración `S` medido en el piloto: **≈113 h / S**. Si el piloto mide `h` h/rep, **`S = 0,29/h`** y por tanto la matriz completa cuesta `390·h = 113/S` horas: el valor observado sustituye a la hipótesis ×3 (`h ≈ 0,29/3 ≈ 0,10`). Hasta el piloto, ×3 es sólo una hipótesis de planificación. El coste de `analysis.measure_energy` se añade aparte y no se usa para justificar recortes.
 
 ## 5. Si el piloto remoto supera 8 h/rep
 
 Ruling del controlador: **se reducen a 10 las repeticiones de los escenarios que no sean SME** y se documenta en el informe de cierre (menos potencia estadística de la que pide `C46`, consecuencia visible y reversible). `SME_20` conserva sus 30 repeticiones por ser la aportación nueva.
 
-- Comando por escenario recortado: `--n-repeats 10` (el resto de flags igual); `SME_20`: `--n-repeats 30`.
-- Total: 12 × 10 + 30 = **150 repeticiones** frente a 390 (≈38 % del presupuesto): ≈43 h en la máquina de la línea base, ≈14 h con ×3.
-- Las semillas siguen siendo el prefijo de `default_rng(42)` (reps 1–10 reutilizables si el `results_schema` coincide); `validate_meta` rechaza cualquier cambio de `n_repeats` sobre un checkpoint existente.
+- Comando por escenario recortado: `--n-repeats 10` (el resto de flags igual); `SME_20`: `--n-repeats 30`. Cada escenario arranca con un checkpoint limpio con ESE `n_repeats`; el piloto de 5 reps se mueve fuera de `results_v2/` antes de lanzar (`GUIA_EJECUCION_REVISION02.md`, §3).
+- Total: 12 × 10 + 30 = **150 repeticiones** frente a 390 (≈38 % del presupuesto). **Aritmética derivada de la `S` observada en el piloto**: con `h > 8` h/rep, `S = 0,29/h < 0,037` y el coste es `150·h > 1200 h ≈50 días` (frente a `390·h > 3120 h ≈130 días` sin recortar); en términos del modelo, `≈43/S h`, no los ≈14 h con ×3 de la sección 4, cuya premisa (`h ≈ 0,10`) es incompatible con `h > 8`. El recorte reduce el coste un 62 % pero **NO hace viable la corrida por sí solo**: hay que acordar un recorte adicional o una máquina más rápida con la revisora antes de lanzar, y documentarlo.
+- Las semillas siguen siendo el prefijo de `default_rng(42)` (reps 1–10 de cada escenario), pero un checkpoint de 30 reps **no se reutiliza** con `--n-repeats 10`: `validate_meta` compara todas las claves del `meta` y rechaza el cambio de `n_repeats`. Empieza con un directorio de escenario limpio.
 - **No se recorta** el catálogo de 15 métodos, ni la muestra de 50 000, ni los mecanismos/tasas, ni se reactiva Optuna por repetición. El recorte se aplica escenario a escenario y se anota en `experiment.log` y en el informe de cierre para que la revisora vea qué escenarios tienen 10 y cuáles 30.
 
 ## 6. Comprobaciones de coste antes de aceptar la corrida

@@ -179,6 +179,14 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cp.validate_meta({**META, "n_trials_optuna": 20})
 
+    def test_validate_meta_rejects_different_n_repeats(self):
+        """Task 10: piloto de 5 reps NO se reanuda con 30 (n_repeats va en meta)."""
+        cp = Checkpoint(self.path)
+        cp.validate_meta({**META, "n_repeats": 5})
+        with self.assertRaisesRegex(ValueError, "difieren: n_repeats"):
+            cp.validate_meta({**META, "n_repeats": 30})
+        self.assertEqual(Checkpoint(self.path).load().meta["n_repeats"], 5)
+
     def test_validate_meta_rejects_foreign_schema(self):
         # Un checkpoint de la línea base (sin results_schema/code_version) no se migra.
         legacy = {

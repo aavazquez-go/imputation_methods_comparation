@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -120,13 +121,15 @@ class ReadinessTests(unittest.TestCase):
             "experiment.log", "results_v2/<id>/checkpoint_repetitions.jsonl",
             "export_results.py", "images/metodologia.pdf", "validate_meta",
             ".experiment.lock", "codecarbon", "NVML", "*.pdf", "revision02-v3",
+            "/tmp/opencode/piloto_MCAR_20_5reps", "difieren: n_repeats",
+            "SCENARIOS_BY_ID", "reps=10",
         )
         for token in required:
             self.assertIn(token, guide, f"falta {token!r} en la guía")
         budget = read_text(os.path.join(ROOT, "docs",
                                         "presupuesto_computacional.md"))
         for token in ("39 h", "72×", "30", "50 000", "8 h/rep", "10",
-                      "OLA_CONFIG"):
+                      "OLA_CONFIG", "S = 0,29/h", "150·h", "> 1200 h"):
             self.assertIn(token, budget, f"falta {token!r} en el presupuesto")
         requirements = read_text(os.path.join(ROOT, "requeriments.txt"))
         for token in ("kaleido==1.5.0", "codecarbon", "scipy", "torch"):
@@ -332,6 +335,85 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("stratified_sample_indices", source)
         self.assertIn("tune_methods_list = []", source)
         self.assertIn("measure_energy", read_text(os.path.join(ROOT, "clases.py")))
+
+    def test_pilot_meta_5_to_30_requires_isolating_checkpoint(self):
+        """Ejecuta el flujo de la guía: piloto 5 reps -> aislar -> matriz 30 reps.
+
+        Confirma el comportamiento REAL de `Checkpoint.validate_meta` (rechaza
+        `n_repeats=5` -> 30) y que el paso documentado (`mv` FUERA de
+        `results_v2/`) deja una corrida definitiva exportable. Sin experimentos:
+        checkpoints sintéticos construidos con `build_meta` y `append_rep`.
+        """
+        root = os.path.join(self.tmp.name, "results_v2")
+        scenario = experiment_config.SCENARIOS_BY_ID["MCAR_20"]
+        meta5 = script.build_meta(scenario, 5, [])
+        meta30 = script.build_meta(scenario, 30, [])
+        cp = Checkpoint(experiment_state.checkpoint_path("MCAR_20", root=root))
+        cp.validate_meta(meta5)
+        for rep, seed in enumerate(SEEDS[:5], start=1):
+            cp.append_rep(rep, seed, {"mean_mode": {k: 0.1 for k in RESULT_METRICS}},
+                          {}, efficiency={"mean_mode": {"runtime_s": 1.0,
+                                                        "energy_kwh": 0.001}})
+
+        # (1) Relanzar el mismo escenario con 30 falla: `n_repeats` está en meta.
+        with self.assertRaisesRegex(ValueError, "difieren: n_repeats"):
+            cp.validate_meta(meta30)
+        self.assertEqual(cp.load().meta["n_repeats"], 5)
+
+        # (2) Paso esperado del piloto (guía §3): mover FUERA de results_v2/.
+        shutil.move(os.path.join(root, "MCAR_20"),
+                    os.path.join(self.tmp.name, "piloto_MCAR_20_5reps"))
+        self.assertFalse(os.path.exists(os.path.join(root, "MCAR_20")))
+
+        # (3) Corrida definitiva: checkpoint limpio con n_repeats=30.
+        cp30 = Checkpoint(experiment_state.checkpoint_path("MCAR_20", root=root))
+        cp30.validate_meta(meta30)
+        self.assertEqual(cp30.load().meta["n_repeats"], 30)
+        for rep, seed in enumerate(SEEDS[:2], start=1):
+            cp30.append_rep(rep, seed,
+                            {"mean_mode": {k: 0.1 for k in RESULT_METRICS}},
+                            {}, efficiency={"mean_mode": {"runtime_s": 1.0,
+                                                          "energy_kwh": 0.001}})
+        write_checkpoint(root, "MAR_30", "MAR", 0.3)
+
+        # (4) La exportación final no ve el piloto ni aborta, y sólo contiene
+        # las repeticiones de la corrida definitiva.
+        out = os.path.join(self.tmp.name, "final.csv")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = export_results.build_rows(root)
+            df = export_results.export(root, out)
+        self.assertEqual(len(rows), 2 + len(METHODS) * 2)
+        self.assertEqual(len(df), len(rows))
+        self.assertEqual({r["mechanism"] for r in rows}, {"MCAR", "MAR"})
+        self.assertFalse(any(r["mechanism"] == "MCAR" and r["repetition"] > 2
+                             for r in rows))
+        self.assertEqual(pd.read_csv(out).shape, df.shape)
+
+    def test_export_ignores_unknown_directories(self):
+        """Un `<id>.old` archivado NO aborta la exportación (guía §7).
+
+        `validate_meta` sigue siendo estricto si se llama directamente, pero
+        `build_rows` filtra por `SCENARIOS_BY_ID` y avisa.
+        """
+        root = fixture_root(self.tmp.name)
+        old_dir = os.path.join(root, "MCAR_20.old")
+        shutil.copytree(os.path.join(root, "MCAR_20"), old_dir)
+        with self.assertRaisesRegex(ValueError, "Escenario desconocido"):
+            export_results.validate_meta({}, "MCAR_20.old", old_dir)
+
+        out = os.path.join(self.tmp.name, "con_old.csv")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rows = export_results.build_rows(root)
+            df = export_results.export(root, out)
+        self.assertIn("[AVISO]", buf.getvalue())
+        self.assertIn("MCAR_20.old", buf.getvalue())
+        self.assertEqual(len(rows), 3 * len(METHODS) * 2)
+        self.assertEqual(len(df), len(rows))
+        self.assertEqual(sorted(df.mechanism.unique()), ["MAR", "MCAR", "MNAR"])
+        again = os.path.join(self.tmp.name, "con_old_again.csv")
+        with contextlib.redirect_stdout(io.StringIO()):
+            export_results.export(root, again)
+        self.assertEqual(read_bytes(out), read_bytes(again))  # idempotente
 
 
 if __name__ == "__main__":

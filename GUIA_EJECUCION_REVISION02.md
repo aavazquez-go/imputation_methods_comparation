@@ -107,10 +107,29 @@ Desde la raíz del clon, con el entorno listo:
 
    ```bash
    .venv/bin/python imputation_experiment_optuna.py --scenario MCAR_20 --pilot --n-repeats 5 --resume 2>&1 | tee -a experiment.log
+   # h = h/rep observada ≈ ([EFICIENCIA] runtime_s total del log) / (5 * 3600);
+   # también se puede usar el rango de `finished_at` de las 5 líneas del checkpoint
    ```
 
-   Si supera **8 h/rep**, aplica el recorte del ruling: `--n-repeats 10` en los
-   escenarios que no sean SME y documenta el cambio; `SME_20` conserva 30.
+   **Paso esperado, no un incidente**: el piloto escribe
+   `results_v2/MCAR_20/checkpoint_repetitions.jsonl` con `n_repeats=5` en el
+   `meta`. Antes de lanzar la matriz, **saca ese directorio de `results_v2/`**
+   para que la corrida definitiva empiece con un checkpoint limpio:
+
+   ```bash
+   mv results_v2/MCAR_20 /tmp/opencode/piloto_MCAR_20_5reps
+   ```
+
+   Motivo: `cp.validate_meta(meta)` se llama siempre y compara TODAS las claves
+   del `meta`, `n_repeats` incluida; relanzar `MCAR_20` con 30 (o con 10 tras el
+   recorte) sobre el checkpoint del piloto falla con «El checkpoint pertenece a
+   otra configuración; difieren: n_repeats». El piloto se conserva fuera de
+   `results_v2/` para medir `h` y para que `export_results.py` no lo vea.
+
+   Si `h > 8 h/rep`, aplica el recorte del ruling: `--n-repeats 10` en los
+   escenarios que no sean SME, documéntalo y consulta la sección 5 de
+   `docs/presupuesto_computacional.md` (el recorte NO basta para hacer viable
+   la corrida por sí solo).
 2. **Los 12 escenarios** MCAR/MAR/MNAR × tasas 20/30/40/50, en orden:
    `MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 MNAR_20 MNAR_30 MNAR_40 MNAR_50`.
 3. **El mecanismo SME al final**: `SME_20` (regla `SME_RULE` en el `meta` del
@@ -119,7 +138,10 @@ Desde la raíz del clon, con el entorno listo:
 `N_REPEATS=30` es el valor por defecto de la CLI (30 repeticiones HoldOut
 70/30 que exigen `main.tex` y `C46`); `--n-repeats N` lo sobreescribe. Las
 semillas salen de `default_rng(42)`: las 5 de la línea base son el prefijo de
-las 30, así que las reps 1–5 son reutilizables si el esquema coincide.
+las 30 en cada corrida de 30 reps. **Las 5 reps del piloto NO se reutilizan**
+(aunque sus semillas coincidan): `n_repeats` forma parte del `meta` y
+`validate_meta` no permite mezclar 5 con 30. Lo que sí es idempotente es
+relanzar con el MISMO `--n-repeats` tras un corte (sección 4).
 
 ---
 
@@ -135,8 +157,9 @@ cd /ruta/a/imputation_methods_comparation
 ```
 
 `--resume` lee `Checkpoint` del escenario y salta las repeticiones ya
-checkpointed; relanzar el mismo comando tras un corte es idempotente. Para
-recorrer la matriz completa (piloto ya hecho), un bucle en la misma sesión:
+checkpointed; relanzar **el mismo comando con el mismo `--n-repeats`** tras un
+corte es idempotente (el piloto de 5 reps ya se movió fuera de `results_v2/`
+en la sección 3). Para recorrer la matriz completa, un bucle en la misma sesión:
 
 ```bash
 for id in MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 \
@@ -155,7 +178,19 @@ tail -f experiment.log
 
 **No lances dos ejecuciones a la vez**: el lock `.experiment.lock` lo impide
 (`acquire_experiment_lock`), pero evita confusiones. Con el recorte por >8 h/rep,
-usa `--n-repeats 10` en el bucle salvo para `SME_20`.
+el bucle debe usar 10 en los 12 escenarios no SME y 30 en `SME_20`, desde el
+principio (cada directorio de escenario se crea con su propio `n_repeats` y no
+se cambia después):
+
+```bash
+for id in MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 \
+          MNAR_20 MNAR_30 MNAR_40 MNAR_50 SME_20; do
+  reps=10
+  [ "$id" = SME_20 ] && reps=30
+  echo "=== $id reps=$reps $(date -Is) ===" | tee -a experiment.log
+  .venv/bin/python imputation_experiment_optuna.py --scenario "$id" --n-repeats "$reps" --resume 2>&1 | tee -a experiment.log
+done
+```
 
 Alcance fijado por el ruling del presupuesto: `OLA_CONFIG` fijo
 (`tune_methods=[]`), **nunca Optuna por repetición**; 30 reps sobre muestra
@@ -178,7 +213,11 @@ Por escenario `<id>`:
   `RESULT_METRICS`), `best_params` y `efficiency`
   (`{metodo: {runtime_s, energy_kwh}}`). JSON estricto: los NaN se escriben
   `null`; `export_results.py` tolera además el literal `NaN` de checkpoints
-  antiguos.
+  antiguos. El `meta` fija TODA la configuración (`n_repeats`,
+  `n_trials_optuna`, `tune_methods`, `results_schema`, `code_version`): no
+  cambies esos valores sobre un checkpoint existente. `export_results.py`
+  exporta sólo los ids de `SCENARIOS_BY_ID` y omite con `[AVISO]` cualquier
+  directorio ajeno, pero aun así mueve pilotos/copias fuera de `results_v2/`.
 - CSV (ruta compartida por todos los escenarios):
   `imputation_experiment_optuna/results_repeated_holdout.csv` (agregados:
   mediana [Q1,Q3] y media±std por métrica) y
@@ -210,8 +249,10 @@ ni en el CSV. `energy_kwh` = NaN cuando `codecarbon` no tiene NVML;
 ## 6. Generar el CSV del paper y copiar resultados/figuras
 
 `export_results.py` SOLO LEE los checkpoints y escribe el CSV que se le indique
-en `--output`; es idempotente (repetirlo produce el mismo fichero). En la
-máquina destino, apuntando al repo del paper:
+en `--output`; es idempotente (repetirlo produce el mismo fichero) y omite con
+`[AVISO]` los directorios que no estén en `SCENARIOS_BY_ID` (pilotos/copias
+`.old` archivadas), para que no aborten la exportación. En la máquina destino,
+apuntando al repo del paper:
 
 ```bash
 .venv/bin/python export_results.py --input results_v2 \
@@ -270,11 +311,12 @@ por un placeholder.
 
 | Síntoma | Causa y acción |
 |---|---|
-| `ValueError: El checkpoint pertenece a otro esquema de resultados` / `... otra configuración; difieren: ...` de `validate_meta` | Cambiaste `n_repeats`, `n_trials_optuna`, `tune_methods`, `results_schema`/`code_version` o `sme_rule` frente al `meta` guardado. No edites ni migres el checkpoint: mueve `results_v2/<id>/` a otro nombre (`mv results_v2/<id> results_v2/<id>.old`), conserva `RESULTS_SCHEMA=revision02-v3` y empieza de cero con el mismo comando. El checkpoint de la línea base de 5 reps está archivado y NUNCA se reanuda. |
+| `ValueError: ... otra configuración; difieren: n_repeats` de `validate_meta` tras el piloto | **Es el paso esperado del piloto, no un fallo**: `n_repeats=5` del piloto frente a 30/10 de la matriz. Ya está previsto en la sección 3: `mv results_v2/MCAR_20 /tmp/opencode/piloto_MCAR_20_5reps` (FUERA de `results_v2/`) y relanza con el `--n-repeats` definitivo. No dejes un `<id>.old` dentro de `results_v2/`. |
+| `ValueError: El checkpoint pertenece a otro esquema de resultados` / `... otra configuración; difieren: ...` de `validate_meta` | Cambiaste `n_repeats`, `n_trials_optuna`, `tune_methods`, `results_schema`/`code_version` o `sme_rule` frente al `meta` guardado. No edites ni migres el checkpoint: **muévelo FUERA de `results_v2/`** (`mv results_v2/<id> /tmp/opencode/<id>_descartado`), conserva `RESULTS_SCHEMA=revision02-v3` y empieza de cero con el mismo comando. `export_results.py` omite con `[AVISO]` los directorios que no estén en `SCENARIOS_BY_ID`, así que un archivado accidental no aborta la exportación, pero no es excusa para dejarlos ahí. El checkpoint de la línea base de 5 reps está archivado y NUNCA se reanuda. |
 | `Ya hay un experimento ejecutándose (...)` o `.experiment.lock` obsoleto | `cat .experiment.lock` y `ps -p <pid>`: si el PID/host ya no existen, `rm .experiment.lock` (o deja que `acquire_experiment_lock` limpie el lock obsoleto por host/pid). No copies el lock de otra máquina ni lances dos corridas a la vez. |
 | `Could not find cuda drivers`, `CUDA_ERROR_NO_DEVICE`, `test_gpu.py` no imprime `GPU:0` | Falta GPU/driver de la rama 550 o el stack CUDA 12.5 no coincide. Comprueba `nvidia-smi`, reinstala con `pip install -r requeriments.txt` (fija `nvidia-*-cu12==12.5.*` y `tensorflow[and-cuda]==2.21.0`) y verifica `LD_LIBRARY_PATH` de los paquetes `nvidia-*-cu12` del `.venv`. Sin GPU los métodos deep degradan y los resultados no son comparables. |
 | `[DEGRADACIÓN] codecarbon sin NVML/GPU o incompatible` | `codecarbon`/NVML no arranca: `runtime_s` se mide siempre con `perf_counter`, `energy_kwh` queda NaN/celda vacía (jamás 0) en `efficiency` y en el CSV. El aviso se emite **una sola vez por proceso**. Comprueba `nvidia-smi` y `.venv/bin/python -c "import codecarbon"`. No aborta la corrida. |
 | Figuras `.pdf` no versionadas / `latexmk` falla por `images/metodologia.pdf` | `*.pdf` está en el `.gitignore` del paper: la figura real no viaja con git. Cópiala desde el checkout `main` (no un placeholder) y usa `git add -f` si debe versionarse. Para exportar figuras plotly/Optuna a `.pdf` hace falta `kaleido==1.5.0`. |
 | `sha256sum` distinto o `[AVISO] No se encontró datasets/df_encoded.csv` | Dataset equivocado o mal copiado: vuelve a copiar `df_encoded.csv` a `datasets/` y compara el hash de la sección 1. El checkpoint valida metadatos, NO hashes del dataset. |
-| Piloto > 8 h/rep | Aplica el recorte del ruling (`--n-repeats 10` salvo `SME_20` con 30) y documéntalo en `experiment.log` y en el informe de cierre; véase `docs/presupuesto_computacional.md`. No reduzcas métodos, muestra ni mecanismos. |
+| Piloto > 8 h/rep | Mueve el piloto fuera de `results_v2/` (sección 3), aplica el recorte del ruling con el bucle de la sección 4 (`--n-repeats 10` salvo `SME_20` con 30) y documéntalo en `experiment.log` y en el informe de cierre. **No creas que costará ≈14 h**: con `h > 8` h/rep observadas, 150 reps son >1200 h ≈50 días; véase la aritmética con `S` observado en `docs/presupuesto_computacional.md` (§5). El recorte reduce el coste un 62 % pero no hace viable la corrida por sí solo: acuerda un recorte adicional o una máquina más rápida con la revisora. No reduzcas métodos, muestra ni mecanismos por tu cuenta. |
 | `results_repeated_holdout.csv` / `results_by_repeat.csv` sobreescritos | Esas dos rutas son compartidas por todos los escenarios: cópialas a `results_v2/<id>/` justo después de cada escenario (sección 5). El checkpoint SÍ es por escenario, así que `--resume` no mezcla resultados. |

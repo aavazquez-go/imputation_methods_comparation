@@ -30,6 +30,9 @@ Reglas de datos (handoffs de la revisión):
   pero un checkpoint antiguo pudo escribir el literal ``NaN`` (``allow_nan``
   por defecto de ``json.dumps``). ``parse_constant`` lo tolera y lo convierte
   en ``None`` en lugar de admitirlo como float NaN silencioso.
+* Sólo se exportan los directorios cuyo id está en ``SCENARIOS_BY_ID``; los
+  ajenos (``<id>.old`` de un piloto/archivado) se omiten con ``[AVISO]`` para
+  no abortar la exportación por un ``Escenario desconocido``.
 
 Sólo LEE los checkpoints y ESCRIBE el CSV indicado en ``--output``.
 """
@@ -124,11 +127,23 @@ def validate_meta(meta, scenario_id, path):
 
 
 def build_rows(input_root):
-    """Filas del CSV largo desde ``<input_root>/<id>/checkpoint_repetitions.jsonl``."""
+    """Filas del CSV largo desde ``<input_root>/<id>/checkpoint_repetitions.jsonl``.
+
+    Sólo se exportan los ids de ``SCENARIOS_BY_ID``: un directorio ajeno
+    (p. ej. el ``<id>.old`` de un piloto o de un cambio de configuración) se
+    omite CON aviso, para que archivar un checkpoint viejo no aborte la
+    exportación final. La guía pide moverlo fuera de ``results_v2/``; ésta es
+    la red de seguridad.
+    """
     rows = []
     for scenario_id in sorted(os.listdir(input_root)):
         path = os.path.join(input_root, scenario_id, CHECKPOINT_NAME)
         if not os.path.isfile(path):
+            continue
+        if scenario_id not in SCENARIOS_BY_ID:
+            print(f"[AVISO] se omite {path}: {scenario_id!r} no está en "
+                  "SCENARIOS_BY_ID (piloto/copia .old); muévelo fuera de "
+                  "results_v2/ para no dejar basura")
             continue
         meta, reps = read_checkpoint(path)
         scenario = validate_meta(meta, scenario_id, path)
