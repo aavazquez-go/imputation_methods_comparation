@@ -802,6 +802,7 @@ class TransformerImputer(TorchModelImputer):
         n_tokens = transformer_token_count(n_features)
         d_model = transformer_d_model(n_features, self.nhead)
         nhead = transformer_nhead(d_model, self.nhead)
+        layers = self.layers  # closure: dentro de la clase anidada self es el nn.Module
 
         class _FeatureTransformer(base):
             def __init__(self):
@@ -811,7 +812,7 @@ class TransformerImputer(TorchModelImputer):
                     d_model=d_model, nhead=nhead,
                     dim_feedforward=max(latent, d_model), batch_first=True)
                 self.encoder = torch.nn.TransformerEncoder(
-                    layer, num_layers=max(1, self.layers))
+                    layer, num_layers=max(1, layers))
                 self.head = torch.nn.Linear(d_model, 1)
 
             def forward(self, x, attn_mask=None):

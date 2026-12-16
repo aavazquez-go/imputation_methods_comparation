@@ -5,7 +5,7 @@ import io
 import unittest
 import warnings
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -30,6 +30,30 @@ FAST_PARAMS = {
     'batch_size': 64,
     'early_stopping': 1,
 }
+
+
+class _FakeModule:
+    """Emula nn.Module: __getattr__ falla con AttributeError, como en Torch."""
+
+    def __getattr__(self, name):
+        raise AttributeError(f'{type(self).__name__} has no attribute {name}')
+
+
+def fake_torch_stack(tabnet=None):
+    """Stack de torch SIMULADO: entra en _build_model sin GPU ni paquetes pesados."""
+    nn = SimpleNamespace(
+        Module=_FakeModule,
+        Linear=MagicMock(),
+        Sequential=MagicMock(),
+        ReLU=MagicMock(),
+        TransformerEncoderLayer=MagicMock(),
+        TransformerEncoder=MagicMock(),
+    )
+    return {
+        'torch': SimpleNamespace(nn=nn),
+        'pl': SimpleNamespace(LightningModule=_FakeModule),
+        'tabnet': tabnet,
+    }
 
 
 class MethodRegistryTests(unittest.TestCase):
@@ -135,6 +159,36 @@ class DeepMethodWiringTests(unittest.TestCase):
                    return_value={'torch': cpu, 'pl': None, 'tabnet': None}):
             self.assertEqual(resolve_torch_device(), 'cpu')
 
+    def test_transformer_build_model_uses_outer_layers(self):
+        # Con torch simulado se entra en _build_model: aquí se escapó el
+        # AttributeError de self.layers dentro de la clase anidada.
+        for layers in (2, 3):
+            stack = fake_torch_stack()
+            imputer = TransformerImputer(layers=layers, nhead=4)
+            model = imputer._build_model(stack, n_features=6)
+            self.assertIsInstance(model, _FakeModule)
+            nn = stack['torch'].nn
+            self.assertEqual(nn.TransformerEncoder.call_args.kwargs['num_layers'], layers)
+            nhead = nn.TransformerEncoderLayer.call_args.kwargs['nhead']
+            d_model = nn.TransformerEncoderLayer.call_args.kwargs['d_model']
+            self.assertGreater(nhead, 1)  # atención multi-cabeza real
+            self.assertEqual(d_model % nhead, 0)
+            self.assertEqual(nn.Linear.call_args_list[0].args, (1, d_model))
+
+    def test_deep_build_models_with_fake_torch_stack(self):
+        # Las 3 arquitecturas se construyen con el stack simulado (DAE, VAE,
+        # Transformer y la rama TabNet real vía pytorch-tabnet simulado).
+        cases = [(AutoencoderImputer, {'variant': 'dae'}, None),
+                 (AutoencoderImputer, {'variant': 'vae'}, None),
+                 (TransformerImputer, {}, None),
+                 (TabNetImputer, {}, MagicMock())]
+        for cls, cfg, tabnet in cases:
+            with self.subTest(cls=cls.__name__, **cfg):
+                stack = fake_torch_stack(tabnet=tabnet)
+                model = cls(**cfg)._build_model(stack, n_features=6)
+                self.assertIsInstance(model, _FakeModule)
+        self.assertEqual(cases[-1][2].call_args.kwargs['n_steps'], 3)
+
     def test_lightning_module_is_the_model_base(self):
         marker = type('LightningModule', (), {})
         nn_module = type('Module', (), {})
@@ -198,7 +252,11 @@ class DeepMethodWiringTests(unittest.TestCase):
         self.assertIn('nhead', [s[0] for s in SEARCH_SPACES['transformer']])
         self.assertIn('tabnet_n_steps', [s[0] for s in SEARCH_SPACES['tabnet']])
 
-    def test_torch_free_path_is_a_documented_degradation(self):
+    @patch('clases.import_torch_stack',
+           return_value={'torch': None, 'pl': None, 'tabnet': None})
+    def test_torch_free_path_is_a_documented_degradation(self, _stack):
+        # Mock explícito: la degradación se prueba también en la máquina destino
+        # (donde torch SÍ está instalado), sin depender del entorno.
         X = np.array([[1.0, np.nan, 3.0], [2.0, 5.0, np.nan]])
         exp = ImputationExperiment()
         imputer = exp._build_imputer_with_params('tabnet', {})
