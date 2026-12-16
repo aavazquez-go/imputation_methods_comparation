@@ -9,7 +9,11 @@ import argparse
 
 # Parámetros fijos del protocolo (la tasa y el mecanismo vienen del escenario).
 SEED = 42
-N_REPEATS = 5
+# 30 repeticiones HoldOut 70/30 (main.tex, C46). Es el valor por defecto de la
+# CLI; --n-repeats N lo sobreescribe y --pilot lo baja a PILOT_N_REPEATS. Las
+# semillas siguen saliendo de default_rng(SEED): las 5 de la línea base
+# (89250953, 773956048, 654571518, 438878439, 433015235) son el PREFIJO de 30.
+N_REPEATS = 30
 N_TRIALS_OPTUNA = 20
 TEST_SIZE = 0.3
 INNER_CV_SPLITS = 5

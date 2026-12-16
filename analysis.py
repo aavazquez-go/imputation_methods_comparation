@@ -27,8 +27,10 @@ mide además ``runtime_s``/``energy_kwh`` de un callable con codecarbon.
     y la GPU/CUDA 12.5 visibles, el tracker arranca y devuelve el consumo real
     (CPU+GPU+RAM) en kWh. Un fallo de arranque/lectura del tracker (NVML
     ausente, versión incompatible) degrada igualmente, sin abortar el callable.
-    Handoff: la guía de ejecución remota (Task 10) debe documentar el caso
-    «codecarbon sin NVML»; aquí no se tocan guías por mandato del plan.
+    Task 10 cablea ``measure_energy`` en ``clases.run_experiment_repeated_holdout``:
+    se invoca por (método, repetición), así que el aviso de degradación se emite
+    UNA SOLA VEZ por proceso (``_warn_degradation``), no 15×30×13 veces. La guía
+    ``GUIA_EJECUCION_REVISION02.md`` documenta el caso «codecarbon sin NVML».
 """
 
 import os
@@ -179,13 +181,27 @@ def friedman_nemenyi(by_repeat, metric=DEFAULT_METRIC, alpha=ALPHA):
     return result
 
 
+# `measure_energy` se llama por (método, repetición) en la matriz completa:
+# un solo aviso por proceso evita inundar `experiment.log` con [DEGRADACIÓN].
+_ENERGY_WARNED = False
+
+
+def _warn_degradation(message):
+    """Imprime el aviso de degradación una sola vez por proceso."""
+    global _ENERGY_WARNED
+    if _ENERGY_WARNED:
+        return
+    _ENERGY_WARNED = True
+    print(f'[DEGRADACIÓN] {message}')
+
+
 def _energy_tracker():
     """Tracker offline de codecarbon, o None (con aviso) si no está disponible."""
     try:
         from codecarbon import OfflineEmissionsTracker
     except Exception as exc:
-        print(f'[DEGRADACIÓN] codecarbon no disponible ({exc}): runtime_s se mide '
-              'siempre, energy_kwh = NaN (no medido)')
+        _warn_degradation(f'codecarbon no disponible ({exc}): runtime_s se mide '
+                          'siempre, energy_kwh = NaN (no medido)')
         return None
     try:
         # Offline: sin red ni API; save_to_file=False evita emissions.csv.
@@ -193,8 +209,9 @@ def _energy_tracker():
                                        measure_power_secs=1,
                                        log_level='error', save_to_file=False)
     except Exception as exc:
-        print(f'[DEGRADACIÓN] codecarbon sin NVML/GPU o incompatible ({exc}): '
-              'energy_kwh = NaN (no medido); se activará en la máquina destino')
+        _warn_degradation(f'codecarbon sin NVML/GPU o incompatible ({exc}): '
+                          'energy_kwh = NaN (no medido); se activará en la '
+                          'máquina destino')
         return None
 
 
@@ -221,8 +238,8 @@ def measure_energy(fn):
         try:
             tracker.start()
         except Exception as exc:
-            print(f'[DEGRADACIÓN] no se pudo iniciar codecarbon ({exc}): '
-                  'energy_kwh = NaN (no medido)')
+            _warn_degradation(f'no se pudo iniciar codecarbon ({exc}): '
+                              'energy_kwh = NaN (no medido)')
             tracker = None
     energy_kwh = float('nan')
     start = time.perf_counter()
@@ -234,11 +251,11 @@ def measure_energy(fn):
             try:
                 energy_kwh = _energy_kwh(tracker, tracker.stop())
             except Exception as exc:
-                print(f'[DEGRADACIÓN] no se pudo leer la energía ({exc}): '
-                      'energy_kwh = NaN (no medido)')
+                _warn_degradation(f'no se pudo leer la energía ({exc}): '
+                                  'energy_kwh = NaN (no medido)')
             if not np.isfinite(energy_kwh):
-                print('[DEGRADACIÓN] codecarbon no devolvió energía: '
-                      'energy_kwh = NaN (no medido)')
+                _warn_degradation('codecarbon no devolvió energía: '
+                                  'energy_kwh = NaN (no medido)')
     return runtime_s, float(energy_kwh)
 
 

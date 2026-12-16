@@ -35,4 +35,5 @@ class ScriptLockTests(unittest.TestCase):
         self.assertEqual(kwargs["code_version"], script.experiment_config.CODE_VERSION)
         self.assertEqual(mock_cp.call_args.args[0],
                          experiment_state.checkpoint_path("MCAR_20"))
-        self.assertEqual(kwargs["tune_methods"], ["miss_forest", "mice", "soft_impute", "gain"])
+        # Ruling del presupuesto (Task 10): OLA_CONFIG fijo, sin Optuna por repetición.
+        self.assertEqual(kwargs["tune_methods"], [])

@@ -14,7 +14,7 @@ from sklearn.pipeline import Pipeline
 import warnings
 warnings.filterwarnings('ignore')
 from fancyimpute import SoftImpute
-from clases import ImputationExperiment, TUNE_METHODS
+from clases import ImputationExperiment, TUNE_METHODS, stratified_sample_indices
 
 import tensorflow as tf
 
@@ -118,14 +118,20 @@ def main(args=None):
     mechanism = scenario['mechanism']
     missing_rate = scenario['missing_rate']
     n_repeats = args.n_repeats
-    print("Experimento 02: Hold-out 70/30 repetido + Optuna (Búsqueda solo en train)")
+    print("Experimento 02: Hold-out 70/30 repetido (OLA_CONFIG fijo; "
+          "Optuna desactivado por presupuesto)")
     print("=" * 80)
     print(f"Escenario {scenario['id']}: mechanism={mechanism}, "
           f"missing_rate={missing_rate}, n_repeats={n_repeats}, "
           f"results_schema={experiment_config.RESULTS_SCHEMA}, "
           f"code_version={experiment_config.CODE_VERSION}")
 
-    tune_methods_list = list(TUNE_METHODS)
+    # Ruling del presupuesto (Task 10): OLA_CONFIG fijo, NUNCA Optuna por
+    # repetición. `TUNE_METHODS` sigue existiendo para tunar una sola vez por
+    # (mecanismo, tasa, método) si se decide en la máquina destino; el `meta`
+    # del checkpoint declara la lista vacía para que `validate_meta` no mezcle
+    # configuraciones. Alternativa descartada: 20 trials × 5 folds × 30 reps.
+    tune_methods_list = []
     if mechanism == experiment_config.SME_MECHANISM:
         print(f"Regla SME: {missingness.SME_RULE['score']}")
         print(f"Covariantes SME: {missingness.SME_RULE['covariates']}")
@@ -145,24 +151,19 @@ def main(args=None):
         if pending:
             print(f"Reanudando desde la repetición {pending[0]}")
 
-    # Cargar el dataset
-    df_path = '/home/angel/Workspace/datasets/df_encoded.csv'
+    # Cargar el dataset: la ruta portátil es `datasets/df_encoded.csv` (la guía
+    # pide copiarlo ahí y verificar su sha256sum); el resto son alternativas.
+    df_paths = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datasets', 'df_encoded.csv'),
+        'df_encoded.csv',
+        '/home/angel/Workspace/datasets/df_encoded.csv',
+        '/media/datos/WORKSPACE/DOCTORADO/phd_code/notebooks/experiments/df_encoded.csv',
+    ]
+    df_path = next((p for p in df_paths if os.path.exists(p)), df_paths[0])
     if not os.path.exists(df_path):
-        # Intentar rutas alternativas si existen
-        alt_paths = [
-            'df_encoded.csv',
-            '/media/datos/WORKSPACE/DOCTORADO/phd_code/notebooks/experiments/df_encoded.csv'
-        ]
-        found = None
-        for ap in alt_paths:
-            if os.path.exists(ap):
-                found = ap
-                break
-        if found is not None:
-            df_path = found
-        else:
-            print(f"AVISO: No se encontró {df_path}. Ajusta la ruta al dataset.")
-    
+        print(f"[AVISO] No se encontró {df_path}; cópialo según "
+              "GUIA_EJECUCION_REVISION02.md y comprueba su sha256sum")
+    print(f"Dataset: {df_path}")
     df = pd.read_csv(df_path)
     print(f"Columnas del dataframe: {df.columns}")
 
@@ -172,11 +173,13 @@ def main(args=None):
     print(f"Tipos de columna: {sum(k == 'numeric' for k in feature_types.kinds)} "
           f"numéricas, {sum(k == 'dummy' for k in feature_types.kinds)} dummies")
     X = df.values
-    rng_sub = np.random.default_rng(42)
     mask = ~np.isnan(X).any(axis=1)
     X_complete = X[mask]
-    sample_size = min(50000, len(X_complete))
-    X = X_complete[rng_sub.choice(len(X_complete), size=sample_size, replace=False)]
+    # Ruling del presupuesto: muestra ESTRATIFICADA de 50 000 (sector N3_*),
+    # determinista; `stratified_sample_indices` degrada con aviso en --smoke/tests.
+    sample_idx = stratified_sample_indices(X_complete, feature_types,
+                                           size=50000, seed=SEED)
+    X = X_complete[sample_idx]
     print(f"Dataset: {X.shape[0]} muestras, {X.shape[1]} features")
     
     # Inicializar experimento
@@ -210,7 +213,28 @@ def main(args=None):
         # -----------------------------------------------
         plots_dir = 'imputation_experiment_optuna/plots'
         os.makedirs(plots_dir, exist_ok=True)
-        
+
+        # (0) EFICIENCIA (Task 10): runtime_s/energy_kwh medidos por
+        # (método, repetición) y guardados en el checkpoint por `clases.py`.
+        try:
+            import analysis
+            eff_rows = []
+            for rep_idx, by_method in enumerate(
+                    results_repeated.get('efficiency', []), start=1):
+                for method, values in by_method.items():
+                    eff_rows.append({'method': method, 'repetition': rep_idx,
+                                     'runtime_s': values.get('runtime_s'),
+                                     'energy_kwh': values.get('energy_kwh')})
+            if eff_rows:
+                eff_df = pd.DataFrame(eff_rows)
+                print(f"[EFICIENCIA] runtime_s total={eff_df.runtime_s.sum():.1f}s, "
+                      f"energy_kwh total={eff_df.energy_kwh.sum(min_count=1):.6f} "
+                      "(NaN = sin codecarbon/NVML, nunca 0)")
+                analysis.letter_value_plot(
+                    eff_df, f'{plots_dir}/letter_value_runtime.png')
+        except Exception as e:
+            print(f"No se pudo generar el Letter-Value plot: {e}")
+
         # (1) FIGURA PRINCIPAL: boxplot de métricas de TEST por método (repeticiones)
         try:
             experiment.plot_repeated_holdout_boxplot(

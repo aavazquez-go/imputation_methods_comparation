@@ -2,6 +2,8 @@
 
 import atexit
 import json
+import math
+import numbers
 import os
 import signal
 import socket
@@ -134,6 +136,25 @@ class CheckpointState:
     reps: dict[int, dict] = field(default_factory=dict)
 
 
+def _json_safe(value):
+    """Normaliza NaN/Inf a None y escalares numpy a tipos JSON nativos.
+
+    ``append_rep`` recibe métricas de numpy (``np.nan`` en SME_20 cuando no hay
+    dummies amputadas). Con ``json.dumps`` por defecto (allow_nan=True) se
+    escribiría el literal ``NaN``, que NO es JSON estricto; aquí se escribe
+    ``null`` y ``allow_nan=False`` lo garantiza.
+    """
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return value
+    if not math.isfinite(float(value)):
+        return None
+    return int(value) if isinstance(value, numbers.Integral) else float(value)
+
+
 class Checkpoint:
     """Checkpoint JSONL: una línea de metadatos y una por repetición completada."""
 
@@ -150,7 +171,8 @@ class Checkpoint:
         with open(self.path, "a") as f:
             if needs_newline:
                 f.write("\n")
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(json.dumps(_json_safe(record), ensure_ascii=False,
+                               allow_nan=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -181,7 +203,8 @@ class Checkpoint:
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
         with open(self.path, "w") as f:
             if state.meta is not None:
-                f.write(json.dumps(state.meta, ensure_ascii=False) + "\n")
+                f.write(json.dumps(_json_safe(state.meta), ensure_ascii=False,
+                                   allow_nan=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
 
@@ -213,23 +236,30 @@ class Checkpoint:
                 f"difieren: {', '.join(differing)}"
             )
 
-    def append_rep(self, rep, rep_seed, results, best_params):
+    def append_rep(self, rep, rep_seed, results, best_params, efficiency=None):
         """Guarda una repetición con el esquema completo ``RESULT_METRICS`` (Task 8).
 
         Las métricas ausentes se escriben como ``null`` de forma explícita: así
         un checkpoint viejo o un escenario SME_20 sin dummies amputadas no
-        introduce un 0 silencioso en ``error_rate_categorical``.
+        introduce un 0 silencioso en ``error_rate_categorical``. ``efficiency``
+        es opcional: ``{metodo: {runtime_s, energy_kwh}}`` medido por
+        ``analysis.measure_energy`` (Task 10); se normaliza igual que el resto.
         """
         normalized = {
             method: {key: (result or {}).get(key) for key in RESULT_METRICS}
             for method, result in results.items()
         }
-        self._append_record(
-            {
-                "rep": rep,
-                "rep_seed": rep_seed,
-                "finished_at": datetime.now().isoformat(),
-                "results": normalized,
-                "best_params": best_params,
+        record = {
+            "rep": rep,
+            "rep_seed": rep_seed,
+            "finished_at": datetime.now().isoformat(),
+            "results": normalized,
+            "best_params": best_params,
+        }
+        if efficiency is not None:
+            record["efficiency"] = {
+                method: {key: (values or {}).get(key)
+                         for key in ("runtime_s", "energy_kwh")}
+                for method, values in efficiency.items()
             }
-        )
+        self._append_record(record)

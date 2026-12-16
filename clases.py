@@ -101,6 +101,35 @@ def empty_result(fit_time=np.nan, impute_time=np.nan):
     result['fit_time'] = fit_time
     result['impute_time'] = impute_time
     return result
+
+
+def stratified_sample_indices(X, feature_types, size=50000, seed=42):
+    """Índices de una muestra estratificada de ``size`` tuplas completas (Task 10).
+
+    Estrato = sector de la PYME, es decir el grupo de dummies ``N3_*`` de
+    ``FeatureTypes``: se conserva su proporción en la submuestra de 50 000
+    (ruling del presupuesto), en vez del muestreo uniforme anterior. Sin
+    dummies de sector (datos sintéticos de tests/``--smoke``) degrada con aviso
+    a muestreo aleatorio simple con ``default_rng(seed)``.
+    """
+    n = X.shape[0]
+    size = min(int(size), n)
+    if size == n:
+        return np.arange(n)
+    sector = ([j for j, name in enumerate(feature_types.names)
+               if name.startswith('N3_')] if feature_types is not None else [])
+    if not sector:
+        print('[AVISO] sin dummies N3_* para estratificar: muestra aleatoria simple')
+        return np.random.default_rng(seed).choice(n, size=size, replace=False)
+    labels = np.asarray(X)[:, sector].argmax(axis=1)
+    try:
+        sample, _ = train_test_split(np.arange(n), train_size=size,
+                                     stratify=labels, random_state=seed)
+        return sample
+    except ValueError as exc:
+        print(f'[AVISO] no se pudo estratificar ({exc}): muestra aleatoria simple')
+        return np.random.default_rng(seed).choice(n, size=size, replace=False)
+
 # Sustituye las antiguas comprobaciones isinstance()/listas hardcodeadas.
 # Task 8 elimina las ramas por transductividad de los caminos de evaluación
 # (todos ajustan en train y aplican en validación/test); el catálogo queda
@@ -1689,7 +1718,12 @@ class ImputationExperiment:
         print("="*70)
         print("EXPERIMENTO: Hold-out 70/30 repetido + Inner CV + Optuna")
         print("="*70)
-        
+
+        # Task 10: medida real de runtime_s/energy_kwh por (método, repetición)
+        # en la máquina destino; import diferido para no cargar scipy/codecarbon
+        # en los paths que no ejecutan la matriz.
+        import analysis
+
         rs_base = random_state if random_state is not None else self.random_state
         rng = np.random.default_rng(rs_base)
         # Conservado para Task 8 (MAE por tipo / Error Rate en categóricas).
@@ -1708,6 +1742,8 @@ class ImputationExperiment:
         
         # Estructura resultados
         results_by_repeat = {m: [] for m in methods_to_eval}
+        # Task 10: eficiencia por (método, repetición) para runtime_s/energy_kwh.
+        efficiency_by_rep = []
 
         # Reanudación: con resume=False se descarta el checkpoint anterior
         completed = {}
@@ -1731,6 +1767,9 @@ class ImputationExperiment:
                 for mname in methods_to_eval:
                     if mname in rec_results:
                         results_by_repeat[mname].append(rec_results[mname])
+                # Repetición recuperada del checkpoint: su eficiencia, si existe,
+                # ya está en el registro; no se vuelve a medir (idempotencia).
+                efficiency_by_rep.append(completed[rep + 1].get('efficiency') or {})
                 continue
             rng_rep = np.random.default_rng(rep_seed)
             rep_best_params = {}
@@ -1771,40 +1810,52 @@ class ImputationExperiment:
             print(f"Missing: train={np.sum(np.isnan(X_tr_miss))}, test={np.sum(np.isnan(X_te_miss))}")
             
             # Por cada método
+            efficiency = {}
             for mname in methods_to_eval:
                 try:
                     print(f"\n--- {mname} (rep {rep+1}) ---")
-                    mname_low = mname.lower()
-                    if OPTUNA_AVAILABLE and mname in tune_methods:
-                        # Buscar mejores HP con solo train70 + inner CV
-                        best_params, best_score = self.tune_with_optuna(
-                            mname, X_tr_miss, y_tr_full,
-                            inner_cv_splits=inner_cv_splits,
-                            n_trials=n_trials_optuna,
-                            metric=metric,
-                            random_state=rep_seed
-                        )
-                        rep_best_params[mname] = best_params
-                        # Reentrenar con TODO train70 usando best_params
-                        imputer_final = self._build_imputer_with_params(mname, best_params)
-                    else:
-                        # Usar params por defecto (OLA_CONFIG)
-                        imputer_final = self._build_imputer_with_params(mname, {})
-                    
-                    # Ajustar en train70 y APLICAR en test30 (solo sobre NaN);
-                    # el reentrenamiento es el último ajuste del protocolo.
-                    res_te = self._evaluate_final_holdout(
-                        imputer_final, X_tr_miss, X_te_miss, y_te_full,
-                        feature_types=feature_types)
-                    results_by_repeat[mname].append(res_te)
-                    print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | "
-                          f"MSE={res_te['mse']:.4f} MAE={res_te['mae_continuous']:.4f} "
-                          f"ErrorRate={res_te['error_rate_categorical']:.4f} R²={res_te['r2']:.4f} | "
-                          f"fit={res_te['fit_time']:.3f}s impute={res_te['impute_time']:.3f}s")
+                    state = {}
+
+                    def evaluate_method(mname=mname):
+                        """Ajuste + aplicación bajo `analysis.measure_energy` (Task 10)."""
+                        if OPTUNA_AVAILABLE and mname in tune_methods:
+                            # Buscar mejores HP con solo train70 + inner CV
+                            best_params, best_score = self.tune_with_optuna(
+                                mname, X_tr_miss, y_tr_full,
+                                inner_cv_splits=inner_cv_splits,
+                                n_trials=n_trials_optuna,
+                                metric=metric,
+                                random_state=rep_seed
+                            )
+                            rep_best_params[mname] = best_params
+                            # Reentrenar con TODO train70 usando best_params
+                            imputer_final = self._build_imputer_with_params(mname, best_params)
+                        else:
+                            # Usar params por defecto (OLA_CONFIG)
+                            imputer_final = self._build_imputer_with_params(mname, {})
+
+                        # Ajustar en train70 y APLICAR en test30 (solo sobre NaN);
+                        # el reentrenamiento es el último ajuste del protocolo.
+                        state['res_te'] = self._evaluate_final_holdout(
+                            imputer_final, X_tr_miss, X_te_miss, y_te_full,
+                            feature_types=feature_types)
+                        res_te = state['res_te']
+                        print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | "
+                              f"MSE={res_te['mse']:.4f} MAE={res_te['mae_continuous']:.4f} "
+                              f"ErrorRate={res_te['error_rate_categorical']:.4f} R²={res_te['r2']:.4f} | "
+                              f"fit={res_te['fit_time']:.3f}s impute={res_te['impute_time']:.3f}s")
+
+                    # Medición real de runtime_s/energy_kwh en la máquina destino;
+                    # sin codecarbon/NVML degrada a (runtime_s, NaN) con un aviso.
+                    runtime_s, energy_kwh = analysis.measure_energy(evaluate_method)
+                    efficiency[mname] = {'runtime_s': runtime_s,
+                                         'energy_kwh': energy_kwh}
+                    results_by_repeat[mname].append(state['res_te'])
                 except Exception as e:
                     print(f"Error en {mname} rep {rep+1}: {e}")
                     rep_failed = True
                     results_by_repeat[mname].append(empty_result())
+            efficiency_by_rep.append(efficiency)
 
             if checkpoint is not None and not rep_failed:
                 results_this_rep = {
@@ -1812,7 +1863,8 @@ class ImputationExperiment:
                     for mname in methods_to_eval
                     if results_by_repeat[mname]
                 }
-                checkpoint.append_rep(rep + 1, rep_seed, results_this_rep, rep_best_params)
+                checkpoint.append_rep(rep + 1, rep_seed, results_this_rep,
+                                      rep_best_params, efficiency=efficiency)
 
         # Agregación (Step 6): mediana [IQR] y media±std POR MÉTRICA sobre las
         # repeticiones HoldOut; nunca se promedian medidas de la CV interna.
@@ -1820,6 +1872,7 @@ class ImputationExperiment:
             'by_repeat': results_by_repeat,
             'n_repeats': n_repeats,
             'aggregates': self.aggregate_results(results_by_repeat),
+            'efficiency': efficiency_by_rep,
         }
         return self.repeated_results
 

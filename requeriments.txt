@@ -66,13 +66,17 @@ lightgbm
 # tests estadisticos y eficiencia energetica (Task 9)
 # analysis.py usa scipy (Friedman, Wilcoxon+Holm, Nemenyi) y seaborn
 # (Letter-Value plot, ya declarado arriba). codecarbon mide energy_kwh con
-# OfflineEmissionsTracker en la máquina destino (GPU/CUDA 12.5 + NVML).
-# Sin codecarbon/NVML hay DEGRADACIÓN con aviso: runtime_s se mide siempre,
-# energy_kwh = NaN («no medido», nunca 0); los tests locales pasan igual.
-# Handoff a la guía de ejecución remota (Task 10): «codecarbon sin NVML».
+# OfflineEmissionsTracker en la máquina destino (GPU/CUDA 12.5 + NVML):
+# analysis.measure_energy está CABLEADO en
+# clases.run_experiment_repeated_holdout por (método, repetición) y el
+# resultado va a `efficiency` del Checkpoint (Task 10).
+# Sin codecarbon/NVML hay DEGRADACIÓN con un único aviso por proceso:
+# runtime_s se mide siempre, energy_kwh = NaN («no medido», nunca 0);
+# los tests locales pasan igual. Caso documentado en
+# GUIA_EJECUCION_REVISION02.md («codecarbon sin NVML»).
 scipy
 codecarbon
-# exportacion PNG de las figuras de Optuna
+# exportacion PNG/PDF de las figuras de plotly/Optuna
 kaleido==1.5.0
 
 # Jupyter: solo para ejecutar el notebook

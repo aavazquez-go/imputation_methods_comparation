@@ -1,0 +1,280 @@
+# Guía de ejecución remota de la revisión 02 (matriz de experimentos)
+
+**Guía vigente** para ejecutar la matriz nueva de `EXP` =
+`imputation_methods_comparation`, rama `review-02-benchmark`. Las guías
+`GUIA_EJECUCION_OTRA_PC.md` y `docs/EJECUCION_OTRA_MAQUINA.md` son
+**históricas**: describen otra rama, otra CLI y rutas/números de línea
+antiguos; no las sigas.
+
+Aquí el código se deja LISTO: **los experimentos NO se ejecutan en esta
+máquina**. Se ejecutan en una máquina destino con GPU/CUDA 12.5 y mejores
+prestaciones. Esta guía usa símbolos (`SCENARIOS`, `Checkpoint`,
+`measure_energy`, `OLA_CONFIG`, `RESULT_METRICS`, `validate_meta`) y rutas;
+no números de línea ni HEAD. El alcance y las horas están en
+`docs/presupuesto_computacional.md`.
+
+Resultado final buscado: `docs/imputation_results_v2.csv` en el repo del paper,
+con el esquema `mechanism, rate, method, repetition, mae, error_rate, mse,
+runtime_s, energy_kwh, seed`, más las figuras. El esquema del checkpoint es
+`revision02-v3` (`RESULTS_SCHEMA`); el código es `CODE_VERSION`.
+
+---
+
+## 1. Prerrequisitos de la máquina destino
+
+1. **Python 3.13** (probado con 3.13.18) y herramientas: `git`, `tmux` (o
+   `nohup`), `tee`, `sha256sum`, `nvidia-smi`.
+2. **Clonar la rama correcta** (no `main`, no `new-implementation-with-optuna`):
+
+   ```bash
+   git clone -b review-02-benchmark <URL-del-repo-EXP> imputation_methods_comparation
+   cd imputation_methods_comparation
+   git branch --show-current          # debe decir review-02-benchmark
+   ```
+
+3. **Entorno**: `python3.13 -m venv .venv` y
+   `pip install -r requeriments.txt` (el fichero se llama así, con esa grafía).
+   Instala el stack CUDA 12.5 fijado (`tensorflow[and-cuda]==2.21.0` y
+   `nvidia-*-cu12`), `scipy`, `codecarbon`, `torch`, `pytorch-lightning`,
+   `pytorch-tabnet`, `xgboost`, `lightgbm` y `kaleido==1.5.0`. `kaleido` es
+   necesario para exportar las figuras de plotly/Optuna a `.pdf`.
+
+   ```bash
+   python3.13 -m venv .venv
+   .venv/bin/python -m pip install --upgrade pip
+   .venv/bin/python -m pip install -r requeriments.txt
+   .venv/bin/python -c "import numpy,pandas,sklearn,scipy,optuna,tensorflow,codecarbon,kaleido; print('imports ok')"
+   ```
+
+4. **Dataset** (NO versionado; `datasets/` está ignorado): copiar
+   `df_encoded.csv` a `datasets/df_encoded.csv` en la raíz del clon (≈773 MB,
+   1 597 410 filas, 57 columnas: 33 numéricas `N*`/`F*` + 24 dummies) y
+   verificar la integridad con `sha256sum`:
+
+   ```bash
+   sha256sum datasets/df_encoded.csv
+   # 3ed6e837aa4701eb876c6fe5e314aa5a9feac19dfa43a5127ea7f0cfb60f2aa7
+   ```
+
+   Si el hash no coincide, detente: la matriz no es comparable. `main()` busca
+   `datasets/df_encoded.csv` primero y luego rutas alternativas; no hace falta
+   editar el código.
+
+5. **GPU NVIDIA y CUDA 12.5**: driver de la rama 550 compatible con el stack
+   CUDA 12.5 fijado en `requeriments.txt`, NVML visible para `codecarbon`:
+
+   ```bash
+   nvidia-smi                       # driver 550, CUDA 12.5, GPU visible
+   .venv/bin/python test_gpu.py     # debe imprimir GPU:0
+   ```
+
+6. **Línea base archivada**: `imputation_experiment_optuna_v2_baseline/`
+   viaja con git; comprueba sus tres hashes antes de cualquier comparación:
+
+   ```bash
+   .venv/bin/python verify_baseline.py     # debe terminar con "línea base OK"
+   ```
+
+---
+
+## 2. Verificación previa (sin experimentos)
+
+Desde la raíz del clon, con el entorno listo:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v   # suite OK
+.venv/bin/python imputation_experiment_optuna.py --dry-run   # lista los 13 escenarios y sale 0
+.venv/bin/python imputation_experiment_optuna.py --smoke    # 1 repetición sintética 200x6
+.venv/bin/python verify_baseline.py
+.venv/bin/python test_gpu.py
+```
+
+- `--dry-run` usa `parse_args`/`print_scenarios`: valida `SCENARIOS`, imprime
+  `results_schema=revision02-v3 code_version=revision02-1` y sale sin dataset,
+  GPU, lock, checkpoint ni resultados.
+- `--smoke` ejecuta 1 repetición sintética con `mean` sobre datos 200x6: sin
+  dataset real, GPU, lock ni checkpoint.
+- `test_gpu.py` es la comprobación de TensorFlow en `/GPU:0`.
+- Ninguna de estas comprobaciones debe dejar `results_v2/` con resultados,
+  `.experiment.lock` ni `emissions.csv`.
+
+---
+
+## 3. Orden recomendado
+
+1. **Piloto obligatorio** en `MCAR_20` para medir h/rep reales y confirmar el
+   presupuesto (`docs/presupuesto_computacional.md`):
+
+   ```bash
+   .venv/bin/python imputation_experiment_optuna.py --scenario MCAR_20 --pilot --n-repeats 5 --resume 2>&1 | tee -a experiment.log
+   ```
+
+   Si supera **8 h/rep**, aplica el recorte del ruling: `--n-repeats 10` en los
+   escenarios que no sean SME y documenta el cambio; `SME_20` conserva 30.
+2. **Los 12 escenarios** MCAR/MAR/MNAR × tasas 20/30/40/50, en orden:
+   `MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 MNAR_20 MNAR_30 MNAR_40 MNAR_50`.
+3. **El mecanismo SME al final**: `SME_20` (regla `SME_RULE` en el `meta` del
+   checkpoint; `error_rate_categorical` puede ser NaN/`null` por diseño).
+
+`N_REPEATS=30` es el valor por defecto de la CLI (30 repeticiones HoldOut
+70/30 que exigen `main.tex` y `C46`); `--n-repeats N` lo sobreescribe. Las
+semillas salen de `default_rng(42)`: las 5 de la línea base son el prefijo de
+las 30, así que las reps 1–5 son reutilizables si el esquema coincide.
+
+---
+
+## 4. Comando exacto por escenario (tmux / nohup, con --resume)
+
+**Desde la raíz del clon**, en sesión persistente (las salidas son rutas
+relativas al directorio de ejecución):
+
+```bash
+tmux new -s exp
+cd /ruta/a/imputation_methods_comparation
+.venv/bin/python imputation_experiment_optuna.py --scenario MCAR_20 --n-repeats 30 --resume 2>&1 | tee -a experiment.log
+```
+
+`--resume` lee `Checkpoint` del escenario y salta las repeticiones ya
+checkpointed; relanzar el mismo comando tras un corte es idempotente. Para
+recorrer la matriz completa (piloto ya hecho), un bucle en la misma sesión:
+
+```bash
+for id in MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 \
+          MNAR_20 MNAR_30 MNAR_40 MNAR_50 SME_20; do
+  echo "=== $id $(date -Is) ===" | tee -a experiment.log
+  .venv/bin/python imputation_experiment_optuna.py --scenario "$id" --n-repeats 30 --resume 2>&1 | tee -a experiment.log
+done
+```
+
+Alternativa sin `tmux`:
+
+```bash
+nohup .venv/bin/python imputation_experiment_optuna.py --scenario MCAR_20 --n-repeats 30 --resume >> experiment.log 2>&1 &
+tail -f experiment.log
+```
+
+**No lances dos ejecuciones a la vez**: el lock `.experiment.lock` lo impide
+(`acquire_experiment_lock`), pero evita confusiones. Con el recorte por >8 h/rep,
+usa `--n-repeats 10` en el bucle salvo para `SME_20`.
+
+Alcance fijado por el ruling del presupuesto: `OLA_CONFIG` fijo
+(`tune_methods=[]`), **nunca Optuna por repetición**; 30 reps sobre muestra
+estratificada de 50 000 (`stratified_sample_indices`, estrato = dummies
+`N3_*`); 15 métodos del catálogo `METHOD_REGISTRY`; `measure_energy` mide
+`runtime_s`/`energy_kwh` por (método, repetición) y los guarda en `efficiency`
+del checkpoint.
+
+---
+
+## 5. Salidas esperadas
+
+Por escenario `<id>`:
+
+- `results_v2/<id>/checkpoint_repetitions.jsonl`: primera línea de `meta`
+  (`random_state`, `n_repeats`, `n_trials_optuna`, `mechanism`,
+  `missing_rate`, `test_size`, `inner_cv_splits`, `tune_methods`,
+  `results_schema=revision02-v3`, `code_version`; `sme_rule` en `SME_20`) y una
+  línea por repetición con `rep`, `rep_seed`, `results` (las 7 métricas de
+  `RESULT_METRICS`), `best_params` y `efficiency`
+  (`{metodo: {runtime_s, energy_kwh}}`). JSON estricto: los NaN se escriben
+  `null`; `export_results.py` tolera además el literal `NaN` de checkpoints
+  antiguos.
+- CSV (ruta compartida por todos los escenarios):
+  `imputation_experiment_optuna/results_repeated_holdout.csv` (agregados:
+  mediana [Q1,Q3] y media±std por métrica) y
+  `imputation_experiment_optuna/results_by_repeat.csv` (detalle por repetición).
+  **Cópialos a `results_v2/<id>/` antes de lanzar el siguiente escenario** para
+  no perderlos:
+
+  ```bash
+  cp imputation_experiment_optuna/results_repeated_holdout.csv results_v2/MCAR_20/
+  cp imputation_experiment_optuna/results_by_repeat.csv results_v2/MCAR_20/
+  ```
+
+- Figuras en `imputation_experiment_optuna/plots/`: `boxplot_test_metrics.png`,
+  `convergence_repetitions_mse.png`, `letter_value_runtime.png` (Letter-Value
+  plot de `runtime_s`, como la Fig. 2 del OLA) y los diagnósticos de Optuna
+  (vacíos con `OLA_CONFIG` fijo). Cópialas igualmente a
+  `results_v2/<id>/plots/`. La exportación a `.pdf` depende de `kaleido`.
+- `experiment.log` en la raíz: traza de la corrida, avisos `[DEGRADACIÓN]` y
+  resumen `[EFICIENCIA]`.
+- `.experiment.lock` (transitorio, se borra al salir limpiamente).
+
+`error_rate_categorical` = NaN/`null` en `SME_20` es **por diseño** (el
+mecanismo no amputa dummies): nunca se convierte en 0, ni en los agregados,
+ni en el CSV. `energy_kwh` = NaN cuando `codecarbon` no tiene NVML;
+`runtime_s` se mide siempre.
+
+---
+
+## 6. Generar el CSV del paper y copiar resultados/figuras
+
+`export_results.py` SOLO LEE los checkpoints y escribe el CSV que se le indique
+en `--output`; es idempotente (repetirlo produce el mismo fichero). En la
+máquina destino, apuntando al repo del paper:
+
+```bash
+.venv/bin/python export_results.py --input results_v2 \
+  --output /ruta/al/repo-del-paper/docs/imputation_results_v2.csv
+```
+
+Comprobación del esquema y de los NaN esperados (el CSV real SÍ tiene NaN por
+diseño: `error_rate` en `SME_20` = 30 reps × 15 métodos = 450 celdas, y
+`energy_kwh` si no hubo NVML; por eso se ignoran esas dos columnas en la
+comprobación global y se cuentan los NaN de SME explícitamente):
+
+```bash
+.venv/bin/python -c "import pandas as pd; d=pd.read_csv('/ruta/al/repo-del-paper/docs/imputation_results_v2.csv'); print(d.shape, int(d.drop(columns=['error_rate','energy_kwh']).isna().sum().sum()), d[d.mechanism=='SME'].error_rate.isna().sum(), sorted(d.mechanism.unique()))"
+```
+
+Verificación con **fixture sintético** (sin experimentos, sin escribir el CSV
+real en el repo del paper), mismo comando que en el plan:
+
+```bash
+.venv/bin/python export_results.py --input /tmp/opencode/fixture_v2 --output /tmp/opencode/imputation_results_v2.csv
+.venv/bin/python -c "import pandas as pd; d=pd.read_csv('/tmp/opencode/imputation_results_v2.csv'); print(d.shape, d.isna().sum().sum(), sorted(d.mechanism.unique()))"
+# esperado: 0 NaN y ['MAR', 'MCAR', 'MNAR'] (el fixture no incluye SME_20)
+```
+
+Copia de resultados y figuras al repo del paper (ruta de ejemplo
+`$PAPER` = el worktree `revision-02-resolucion`):
+
+```bash
+PAPER=/ruta/al/repo-del-paper
+# Opcional: archivar los CSV por escenario con nombres ÚNICOS (no sobreescribir)
+mkdir -p "$PAPER/docs/resultados_por_escenario"
+for id in MCAR_20 MAR_30 SME_20; do
+  cp "results_v2/$id/results_repeated_holdout.csv" \
+     "$PAPER/docs/resultados_por_escenario/${id}_results_repeated_holdout.csv"
+done
+# Figuras: las que el paper vaya a incluir, también con nombre inequívoco
+cp results_v2/MCAR_20/plots/boxplot_test_metrics.png \
+   "$PAPER/images/boxplot_test_metrics_MCAR_20.png"
+cp results_v2/MCAR_20/plots/letter_value_runtime.png \
+   "$PAPER/images/letter_value_runtime.png"
+# Figura metodológica REAL (no versionada): copiarla desde el checkout `main`
+cp /ruta/al/checkout-main/images/metodologia.pdf "$PAPER/images/metodologia.pdf"
+```
+
+`docs/imputation_results_v2.csv` ya se generó directamente en `$PAPER/docs/`
+con `export_results.py`; no lo escribas a mano ni lo comitee desde `EXP`.
+`images/metodologia.pdf` es la figura real (24 662 B) del checkout `main`,
+**no versionada** porque `*.pdf` está en el `.gitignore` del paper: sin ella
+`latexmk` falla. Las figuras `.pdf` nuevas tampoco se versionan: usa
+`git add -f` sólo si el paper debe incluirlas, y no sustituyas la figura real
+por un placeholder.
+
+---
+
+## 7. Resolución de problemas
+
+| Síntoma | Causa y acción |
+|---|---|
+| `ValueError: El checkpoint pertenece a otro esquema de resultados` / `... otra configuración; difieren: ...` de `validate_meta` | Cambiaste `n_repeats`, `n_trials_optuna`, `tune_methods`, `results_schema`/`code_version` o `sme_rule` frente al `meta` guardado. No edites ni migres el checkpoint: mueve `results_v2/<id>/` a otro nombre (`mv results_v2/<id> results_v2/<id>.old`), conserva `RESULTS_SCHEMA=revision02-v3` y empieza de cero con el mismo comando. El checkpoint de la línea base de 5 reps está archivado y NUNCA se reanuda. |
+| `Ya hay un experimento ejecutándose (...)` o `.experiment.lock` obsoleto | `cat .experiment.lock` y `ps -p <pid>`: si el PID/host ya no existen, `rm .experiment.lock` (o deja que `acquire_experiment_lock` limpie el lock obsoleto por host/pid). No copies el lock de otra máquina ni lances dos corridas a la vez. |
+| `Could not find cuda drivers`, `CUDA_ERROR_NO_DEVICE`, `test_gpu.py` no imprime `GPU:0` | Falta GPU/driver de la rama 550 o el stack CUDA 12.5 no coincide. Comprueba `nvidia-smi`, reinstala con `pip install -r requeriments.txt` (fija `nvidia-*-cu12==12.5.*` y `tensorflow[and-cuda]==2.21.0`) y verifica `LD_LIBRARY_PATH` de los paquetes `nvidia-*-cu12` del `.venv`. Sin GPU los métodos deep degradan y los resultados no son comparables. |
+| `[DEGRADACIÓN] codecarbon sin NVML/GPU o incompatible` | `codecarbon`/NVML no arranca: `runtime_s` se mide siempre con `perf_counter`, `energy_kwh` queda NaN/celda vacía (jamás 0) en `efficiency` y en el CSV. El aviso se emite **una sola vez por proceso**. Comprueba `nvidia-smi` y `.venv/bin/python -c "import codecarbon"`. No aborta la corrida. |
+| Figuras `.pdf` no versionadas / `latexmk` falla por `images/metodologia.pdf` | `*.pdf` está en el `.gitignore` del paper: la figura real no viaja con git. Cópiala desde el checkout `main` (no un placeholder) y usa `git add -f` si debe versionarse. Para exportar figuras plotly/Optuna a `.pdf` hace falta `kaleido==1.5.0`. |
+| `sha256sum` distinto o `[AVISO] No se encontró datasets/df_encoded.csv` | Dataset equivocado o mal copiado: vuelve a copiar `df_encoded.csv` a `datasets/` y compara el hash de la sección 1. El checkpoint valida metadatos, NO hashes del dataset. |
+| Piloto > 8 h/rep | Aplica el recorte del ruling (`--n-repeats 10` salvo `SME_20` con 30) y documéntalo en `experiment.log` y en el informe de cierre; véase `docs/presupuesto_computacional.md`. No reduzcas métodos, muestra ni mecanismos. |
+| `results_repeated_holdout.csv` / `results_by_repeat.csv` sobreescritos | Esas dos rutas son compartidas por todos los escenarios: cópialas a `results_v2/<id>/` justo después de cada escenario (sección 5). El checkpoint SÍ es por escenario, así que `--resume` no mezcla resultados. |

@@ -154,15 +154,19 @@ class EnergyTests(unittest.TestCase):
         """Siempre dos floats: degradación sin codecarbon y medida real en destino."""
         # Forzamos la ausencia de codecarbon para que el test valga también en
         # la máquina destino (aquí no está instalado, por restricción del plan).
-        with patch.dict(sys.modules, {'codecarbon': None}), \
+        with patch('analysis._ENERGY_WARNED', False), \
+                patch.dict(sys.modules, {'codecarbon': None}), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             runtime_s, energy_kwh = analysis.measure_energy(lambda: None)
+            # Task 10: un solo aviso aunque se mida por (método, repetición).
+            analysis.measure_energy(lambda: None)
         self.assertIsInstance(runtime_s, float)
         self.assertIsInstance(energy_kwh, float)
         self.assertGreaterEqual(runtime_s, 0.0)
         self.assertTrue(np.isnan(energy_kwh), 'sin medidor: NaN, nunca 0 silencioso')
         self.assertIn('[DEGRADACIÓN]', buf.getvalue())
         self.assertIn('codecarbon', buf.getvalue())
+        self.assertEqual(buf.getvalue().count('[DEGRADACIÓN]'), 1)
 
         # Camino real (OfflineEmissionsTracker) simulado sin instalar paquetes:
         # se extrae energy_consumed de los datos devueltos por stop().

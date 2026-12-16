@@ -1,4 +1,12 @@
-# Guía para ejecutar el experimento en otra PC
+> **HISTÓRICA — NO SEGUIR (revisión 02).** Esta guía está desactualizada:
+> describe la rama `new-implementation-with-optuna`, un HEAD antiguo, números de
+> línea y una CLI sin `--scenario`/`--resume`/`--dry-run`/`--smoke`. La guía
+> vigente para la matriz nueva es **`GUIA_EJECUCION_REVISION02.md`**
+> (rama `review-02-benchmark`, ejecución en la máquina destino), junto con
+> `docs/presupuesto_computacional.md` y `export_results.py`. Se conserva sólo
+> como referencia histórica del experimento de 5 repeticiones.
+
+# Guía para ejecutar el experimento en otra PC (histórica)
 
 Procedimiento para reproducir `imputation_experiment_optuna.py` en una máquina distinta, incluyendo dataset, entorno, ejecución, salidas y reanudación.
 
