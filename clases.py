@@ -1943,6 +1943,39 @@ class ImputationExperiment:
             direction = 'mayor mejor' if metric in HIGHER_IS_BETTER else 'menor mejor'
             print(f"  {metric} ({direction}): " +
                   ' < '.join(ranking) if ranking else f"  {metric}: sin valores")
+
+        # Task 9: contrastes sobre las muestras pareadas de 'by_repeat'. Se
+        # imprimen APARTE y en pocas líneas: ni columnas nuevas en df, ni
+        # ordenación/ranking único, ni figuras (el reporte sigue limpio).
+        try:
+            import analysis
+            tests = analysis.friedman_nemenyi(self.repeated_results['by_repeat'])
+            pairs = (analysis.holm_wilcoxon_family(self.repeated_results['by_repeat'])
+                     if tests['available'] else {})
+        except ImportError as e:
+            print(f"\nTests estadísticos no disponibles ({e})")
+            return df
+        except Exception as e:
+            print(f"\nTests estadísticos omitidos ({e})")
+            return df
+        print("\nTESTS ESTADÍSTICOS (muestras pareadas por repetición, mse)")
+        if not tests['available']:
+            print(f"  Friedman/Nemenyi no aplicables: {tests['reason']}")
+            return df
+        print(f"  Friedman: chi2={tests['friedman_statistic']:.4f}, "
+              f"p={tests['friedman_pvalue']:.4g}, N={tests['n_repeats']}, "
+              f"k={len(tests['methods'])}, CD={tests['critical_difference']:.3f}")
+        significant = sorted((p, pair) for pair, p in pairs.items()
+                             if p < analysis.ALPHA)
+        if not significant:
+            print(f"  Wilcoxon + Holm: ningún par significativo (p<{analysis.ALPHA})")
+        else:
+            print(f"  Pares significativos (Wilcoxon + Holm, p<{analysis.ALPHA}): "
+                  f"{len(significant)}")
+            for p, (a, b) in significant[:5]:
+                print(f"    {a} vs {b}: p_adj={p:.4g}")
+            if len(significant) > 5:
+                print(f"    ... y {len(significant) - 5} más")
         return df
 
     ## ------------------------------------

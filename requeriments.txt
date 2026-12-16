@@ -64,6 +64,12 @@ pytorch-tabnet
 xgboost
 lightgbm
 # tests estadisticos y eficiencia energetica (Task 9)
+# analysis.py usa scipy (Friedman, Wilcoxon+Holm, Nemenyi) y seaborn
+# (Letter-Value plot, ya declarado arriba). codecarbon mide energy_kwh con
+# OfflineEmissionsTracker en la máquina destino (GPU/CUDA 12.5 + NVML).
+# Sin codecarbon/NVML hay DEGRADACIÓN con aviso: runtime_s se mide siempre,
+# energy_kwh = NaN («no medido», nunca 0); los tests locales pasan igual.
+# Handoff a la guía de ejecución remota (Task 10): «codecarbon sin NVML».
 scipy
 codecarbon
 # exportacion PNG de las figuras de Optuna
