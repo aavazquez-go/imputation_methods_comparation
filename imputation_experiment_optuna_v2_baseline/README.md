@@ -7,9 +7,13 @@ del checkpoint y de que se ejecute la nueva matriz de escenarios en la máquina
 destino.
 
 **Regla: estos ficheros no se modifican, no se reescriben ni se usan como
-checkpoint de entrada de ningún experimento.** Están en modo sólo lectura
-(`0444`) y versionados en git; cualquier comparación se hace leyéndolos, sin
-añadir registros. El checkpoint original
+checkpoint de entrada de ningún experimento.** El modo sólo lectura (`0444`)
+de este checkout es **protección local**: git sólo versiona el bit de
+ejecución (`new file mode 100644`), así que en un clon los ficheros serán
+escribibles (`0644`). La garantía que sí viaja con git es la comprobación de
+hashes `verify_baseline.py` (abajo), que debe pasarse en la máquina destino
+antes de comparar; cualquier comparación se hace leyéndolos, sin añadir
+registros. El checkpoint original
 `imputation_experiment_optuna/checkpoint_repetitions.jsonl` permanece intacto.
 
 ## Contenido
@@ -20,8 +24,14 @@ añadir registros. El checkpoint original
 | `results_repeated_holdout.csv` | `ca65d1ab57faa8ab3e7bda817b4513a20d8d2c9ce6a50082bfb228f5f61c332e` |
 | `results_by_repeat.csv` | `01493ea0601d439b56bfff762ccad63fd7de3442ed533483e61e2281cc6691a9` |
 
-Verificación: `sha256sum <fichero>` contra esta tabla, o `cmp` con los
-originales de `imputation_experiment_optuna/`.
+Verificación automatizada (viaja con git, funciona en el clon de destino):
+
+```bash
+.venv/bin/python verify_baseline.py
+```
+
+También `sha256sum <fichero>` contra esta tabla, o `cmp` con los originales de
+`imputation_experiment_optuna/` cuando existan en la misma máquina.
 
 ## Metadatos de la corrida
 

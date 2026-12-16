@@ -28,6 +28,7 @@ git rev-parse --short HEAD            # cdfa666
 sha256sum datasets/df_encoded.csv | head -c 16   # 3ed6e837aa4701eb
 .venv/bin/python -c "import numpy,pandas,sklearn,optuna; print('imports ok')"  # imports ok
 .venv/bin/python -m unittest discover -s tests -v  # Ran 24 tests in 0.117s / OK
+.venv/bin/python verify_baseline.py               # línea base OK (3 hashes)
 ```
 
 Suite: `tests/test_experiment_state.py`, `tests/test_resume.py`,
@@ -125,14 +126,21 @@ nombres de columna**. Mecanismo actual: **MCAR**; no hay MAR/MNAR en ningún
 ## 5. Línea base archivada
 
 Copia inmutable en `imputation_experiment_optuna_v2_baseline/`: los tres
-ficheros de las 5 reps, en modo sólo lectura (`0444`), con hashes en su
-`README.md` y versionados en git:
+ficheros de las 5 reps, con hashes en su `README.md` y versionados en git.
+El modo `0444` de este checkout es **protección sólo local**: git versiona
+únicamente el bit de ejecución (`new file mode 100644`), así que un clon en la
+máquina destino produce ficheros `0644` escribibles. La garantía que viaja con
+git es `verify_baseline.py` (comprueba la tabla de hashes del `README.md`; sale
+0 si los 3 coinciden y 1 si falta o se alteró alguno), que debe ejecutarse allí
+antes de cualquier comparación:
 
 - `checkpoint_repetitions.jsonl` — `51adf69f91f084cf7f2911024a565b7e0e4e1792741dd1d5847820a01f911441`
 - `results_repeated_holdout.csv` — `ca65d1ab57faa8ab3e7bda817b4513a20d8d2c9ce6a50082bfb228f5f61c332e`
 - `results_by_repeat.csv` — `01493ea0601d439b56bfff762ccad63fd7de3442ed533483e61e2281cc6691a9`
 
-Los hashes coinciden con los originales de `imputation_experiment_optuna/`.
+Los hashes coinciden con los originales de `imputation_experiment_optuna/` y
+se verifican con `.venv/bin/python verify_baseline.py` desde la raíz de `EXP`
+(acepta un directorio alternativo para comprobar una copia).
 **No se borra ni se modifica** `imputation_experiment_optuna/checkpoint_repetitions.jsonl`
 (la Task 5 cambiará el `meta` esperado y la ruta del checkpoint); el archivo sirve para comparar, nunca para
 reanudar una corrida nueva.
