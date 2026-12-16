@@ -62,9 +62,13 @@ class FeatureTypes:
 
     @classmethod
     def from_columns(cls, columns):
-        """``N*``/``F*`` son numéricas (33 en el dataset); el resto, dummies (24)."""
+        """Solo ``N<n>``/``F<n>`` son numéricas (33: 7 N* + 26 ratios F*).
+
+        El resto son las 24 dummies ``N<n>_<etiqueta>`` (sector, solvencia,
+        obligación de reporte, ...), que también empiezan por ``N``.
+        """
         names = tuple(str(c) for c in columns)
-        kinds = tuple(NUMERIC if re.match(r"^[NF]\d", n) else DUMMY for n in names)
+        kinds = tuple(NUMERIC if re.fullmatch(r"[NF]\d+", n) else DUMMY for n in names)
         return cls(names, kinds)
 
     def __len__(self):
@@ -179,28 +183,44 @@ def _mar(A, k, rng, types):
 
     targets = [j for j in range(p) if j != cause]
     per_column = _allocate(k, [n] * len(targets))
+    # Pesos decrecientes por rango de riesgo: la dependencia de la causante se
+    # conserva incluso con kj > n/2 (MAR_50), sin saturar el pool en todas las
+    # filas como ocurriría con un prefijo de orden.
+    weights = np.arange(n, 0, -1, dtype=float)
+    weights /= weights.sum()
     mask = np.zeros(A.shape, dtype=bool)
     for j, kj in zip(targets, per_column):
-        # Mismo conjunto de riesgo (valores bajos/categorías raras), columnas
-        # distintas: patrón no monótono y tasa ajustada entre p-1 variables.
-        pool = order[:min(n, max(kj, 2 * kj))]
-        mask[rng.choice(pool, size=kj, replace=False), j] = True
+        # Columnas distintas del mismo orden de riesgo: patrón no monótono y
+        # tasa ajustada entre p-1 variables.
+        mask[rng.choice(order, size=kj, replace=False, p=weights), j] = True
     return mask
 
 
 def _mnar(A, k, rng, types):
     """[20] Dos mitades por la mediana; una de ellas amputada."""
     n, p = A.shape
-    halves = []
+    halves, chosen = [], []
     for j in range(p):
         if types.kinds[j] == NUMERIC:
             order = np.argsort(A[:, j], kind="stable")
         else:
             order = rng.permutation(n)  # categóricas: muestreo aleatorio por grupo
-        low, high = order[:n // 2], order[n // 2:]
-        halves.append(low if rng.integers(0, 2) == 0 else high)
+        halves.append((order[:n // 2], order[n // 2:]))
+        chosen.append(int(rng.integers(0, 2)))
+    caps = [len(halves[j][chosen[j]]) for j in range(p)]
+    # Con n impar, las mitades elegidas al azar pueden no dar capacidad para
+    # rate=0.5 (k = round(0.5*n*p)); se toma la mitad grande en las columnas
+    # que hagan falta, de forma determinista y reproducible.
+    for j in range(p):
+        if sum(caps) >= k:
+            break
+        small = int(np.argmin([len(h) for h in halves[j]]))
+        if chosen[j] == small:
+            chosen[j] = 1 - small
+            caps[j] = len(halves[j][chosen[j]])
     mask = np.zeros(A.shape, dtype=bool)
-    for j, (half, kj) in enumerate(zip(halves, _allocate(k, [len(h) for h in halves]))):
+    selected = [halves[j][chosen[j]] for j in range(p)]
+    for j, (half, kj) in enumerate(zip(selected, _allocate(k, caps))):
         mask[rng.choice(half, size=kj, replace=False), j] = True
     return mask
 

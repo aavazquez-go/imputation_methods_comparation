@@ -16,6 +16,20 @@ TYPES = FeatureTypes.from_columns(COLUMNS)
 RATES = (0.2, 0.3, 0.4, 0.5)
 MECHANISMS = ("MCAR", "MAR", "MNAR", "SME")
 
+# Cabecera real de datasets/df_encoded.csv (solo la línea de cabecera, no el
+# dataset): 33 numéricas (7 N<n> + 26 ratios F<n>) y 24 dummies N<n>_<etiqueta>.
+REAL_COLUMNS = (
+    "N1,N2,N6,N7,N12,N13,N14,F16,F17,F18,F19,F20,F21,F22,F23,F24,F25,F27,"
+    "F28,F29,F30,F31,F33,F34,F35,F36,F37,F38,F39,F40,F41,F42,F43,"
+    "N3_Agriculture,N3_Construction,N3_Industry,N3_Services,N4_Cooperative,"
+    "N4_Limited Company,N4_Other legal form,N4_Public Limited Company,"
+    "N5_No,N5_Yes,N8_Medium enterprise,N8_Microenterprise,N8_Small company,"
+    "N9_No,N9_Yes,N10_Denied,N10_Does not exist or is not audited,"
+    "N10_Favorable,N10_Qualified,N10_Unfavorable,N11_Female,N11_Male,"
+    "N15_No,N15_Yes"
+).split(",")
+REAL_TYPES = FeatureTypes.from_columns(REAL_COLUMNS)
+
 
 def synthetic_X():
     """200x6: 4 numéricas (2 covariantes N*, 2 ratios F*) + 2 dummies."""
@@ -158,3 +172,89 @@ class MissingnessTests(unittest.TestCase):
             "sme_rule",
             script.build_meta(experiment_config.get_scenario("MCAR_20"), 5),
         )
+
+
+class RealHeaderMissingnessTests(unittest.TestCase):
+    """Cobertura sobre la forma de la cabecera real (57 columnas, n impar)."""
+
+    def real_X(self, n=201):
+        rng = np.random.default_rng(5)
+        X = rng.normal(size=(n, len(REAL_COLUMNS)))
+        for j in REAL_TYPES.dummy_indices:
+            X[:, j] = (rng.random(n) < 0.25 + 0.01 * (j % 5)).astype(float)
+        return X
+
+    @staticmethod
+    def risk(X, cause, types):
+        """Riesgo [5]: valores bajos (continua) o frecuencia de categoría."""
+        if types.kinds[cause] == "numeric":
+            return X[:, cause]
+        vals, counts = np.unique(X[:, cause], return_counts=True)
+        freq = dict(zip(vals, counts))
+        return np.array([freq[v] for v in X[:, cause]], dtype=float)
+
+    def test_real_header_feature_types(self):
+        self.assertEqual(len(REAL_COLUMNS), 57)
+        self.assertEqual(REAL_TYPES.names, tuple(REAL_COLUMNS))
+        self.assertEqual(len(REAL_TYPES.numeric_indices), 33)
+        self.assertEqual(len(REAL_TYPES.dummy_indices), 24)
+        self.assertEqual(sum(REAL_TYPES.is_ratio(j) for j in range(57)), 26)
+        for name in ("N3_Agriculture", "N4_Cooperative", "N8_Medium enterprise",
+                     "N10_Denied", "N11_Female", "N15_No"):
+            self.assertEqual(REAL_TYPES.kinds[REAL_COLUMNS.index(name)], "dummy")
+        # SME intercala covariantes N* (tamaño/antigüedad) y dummies
+        cov = missingness.sme_covariate_indices(REAL_TYPES, 0.2, 200, 57)
+        self.assertTrue(any(j in REAL_TYPES.numeric_indices for j in cov))
+        self.assertTrue(any(j in REAL_TYPES.dummy_indices for j in cov))
+        self.assertFalse(any(REAL_TYPES.is_ratio(j) for j in cov))
+        # Los 4 mecanismos funcionan con la cabecera real y tasa exacta
+        X = self.real_X()
+        for mechanism in MECHANISMS:
+            with self.subTest(mechanism=mechanism):
+                X_missing, mask = ampute(X, mechanism, 0.2, 3, REAL_TYPES)
+                self.assertEqual(int(mask.sum()), round(0.2 * X.size))
+                self.assertEqual(int(np.isnan(X_missing).sum()), int(mask.sum()))
+                if mechanism != "SME":  # SME amputa sobre todo ratios F*
+                    self.assertTrue(mask[:, REAL_TYPES.dummy_indices].any())
+
+    def test_mar_dummy_causative_uses_frequency(self):
+        """La rama por frecuencia de [5] se ejercita con las dummies reales."""
+        X = self.real_X()
+        for seed in range(20):
+            _, mask = ampute(X, "MAR", 0.3, seed, REAL_TYPES)
+            cause = int(np.flatnonzero(~mask.any(axis=0))[0])
+            if cause in REAL_TYPES.dummy_indices:
+                risk = self.risk(X, cause, REAL_TYPES)
+                rows = mask.any(axis=1)
+                self.assertLess(risk[rows].mean(), risk[~rows].mean())
+                break
+        else:
+            self.fail("ninguna semilla eligió una dummy real como causante")
+
+    def test_mar_50_keeps_causative_dependence(self):
+        """MAR_50 no degenera en MCAR: la causante sigue gobernando el riesgo."""
+        for p, types, X in ((57, REAL_TYPES, self.real_X()),
+                            (6, TYPES, synthetic_X())):
+            for rate in (0.4, 0.5):
+                for seed in (1, 2, 3):
+                    with self.subTest(p=p, rate=rate, seed=seed):
+                        _, mask = ampute(X, "MAR", rate, seed, types)
+                        self.assertEqual(int(mask.sum()), round(rate * X.size))
+                        cause = int(np.flatnonzero(~mask.any(axis=0))[0])
+                        risk = self.risk(X, cause, types)
+                        rows = mask.any(axis=1)
+                        self.assertLess(risk[rows].mean(), risk[~rows].mean())
+
+    def test_mnar_50_odd_rows_exact_rate(self):
+        """n impar y rate 0.5: capacidad suficiente para la tasa exacta."""
+        X = self.real_X(201)
+        k = round(0.5 * X.size)
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                X_missing, mask = ampute(X, "MNAR", 0.5, seed, REAL_TYPES)
+                self.assertEqual(int(mask.sum()), k)
+                self.assertEqual(int(np.isnan(X_missing).sum()), k)
+                for j in REAL_TYPES.numeric_indices[:5]:
+                    median = np.median(X[:, j])
+                    hidden = X[mask[:, j], j]
+                    self.assertTrue(np.all(hidden <= median) or np.all(hidden >= median))
