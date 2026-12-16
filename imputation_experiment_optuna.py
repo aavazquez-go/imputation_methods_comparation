@@ -14,7 +14,7 @@ from sklearn.pipeline import Pipeline
 import warnings
 warnings.filterwarnings('ignore')
 from fancyimpute import SoftImpute
-from clases import ImputationExperiment
+from clases import ImputationExperiment, TUNE_METHODS
 
 import tensorflow as tf
 
@@ -83,7 +83,7 @@ def run_smoke():
 def build_meta(scenario, n_repeats, tune_methods=None):
     """Meta del checkpoint; el escenario SME expone además su regla de ausencia."""
     if tune_methods is None:
-        tune_methods = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
+        tune_methods = list(TUNE_METHODS)
     meta = {
         'random_state': SEED,
         'n_repeats': n_repeats,
@@ -125,7 +125,7 @@ def main(args=None):
           f"results_schema={experiment_config.RESULTS_SCHEMA}, "
           f"code_version={experiment_config.CODE_VERSION}")
 
-    tune_methods_list = ['miss_forest', 'mice_hgb', 'soft_impute', 'gain']
+    tune_methods_list = list(TUNE_METHODS)
     if mechanism == experiment_config.SME_MECHANISM:
         print(f"Regla SME: {missingness.SME_RULE['score']}")
         print(f"Covariantes SME: {missingness.SME_RULE['covariates']}")

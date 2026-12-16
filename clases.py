@@ -5,7 +5,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.experimental import enable_iterative_imputer
-from sklearn.impute import SimpleImputer, IterativeImputer
+from sklearn.impute import SimpleImputer, IterativeImputer, KNNImputer
 # from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import (
     cross_val_score, 
@@ -17,6 +17,10 @@ from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.pipeline import Pipeline
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.svm import SVR
+from sklearn.neural_network import MLPRegressor
+from sklearn.ensemble import BaggingRegressor, GradientBoostingRegressor
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -40,6 +44,142 @@ COLORS = {
     'light_green': '#90EE90',  # Verde claro
     'warm_brown': '#D2B48C'    # Marrón cálido
 }
+
+# Catálogo de los 15 métodos de la revisión 02 (Global Constraints del plan).
+# RandomForest/Bagging con árboles = miss_forest; DAE/VAE = autoencoder;
+# mean/most_frequent plegados en mean_mode; sin median (C41).
+METHOD_REGISTRY = {
+    'mean_mode':     {'family': 'baseline',   'transductive': False},
+    'hotdeck_knn':   {'family': 'baseline',   'transductive': False},
+    'decision_tree': {'family': 'tree',       'transductive': False},
+    'svm':           {'family': 'svm',        'transductive': False},
+    'mlp':           {'family': 'neural',     'transductive': False},
+    'miss_forest':   {'family': 'forest',     'transductive': True},
+    'bagging_svm':   {'family': 'bagging',    'transductive': False},
+    'bagging_mlp':   {'family': 'bagging',    'transductive': False},
+    'boosting':      {'family': 'boosting',   'transductive': False},
+    'mice':          {'family': 'iterative',  'transductive': False},
+    'soft_impute':   {'family': 'matrix',     'transductive': True},
+    'gain':          {'family': 'generative', 'transductive': True},
+    'autoencoder':   {'family': 'deep',       'transductive': True},
+    'transformer':   {'family': 'deep',       'transductive': True},
+    'tabnet':        {'family': 'deep',       'transductive': True},
+}
+
+EXPECTED_METHODS = frozenset(METHOD_REGISTRY)
+# Sustituye las comprobaciones isinstance()/listas hardcodeadas repartidas por
+# evaluate_imputation_method, _evaluate_imputation_on_data, tune_with_optuna y
+# _evaluate_final_holdout. Task 8 usa este catálogo para cerrar la fuga.
+TRANSDUCTIVE_METHODS = frozenset(
+    name for name, spec in METHOD_REGISTRY.items() if spec['transductive']
+)
+# Sólo estas 4 familias tuneadas heredadas de la línea base; el resto de la
+# matriz usa OLA_CONFIG fijo para no depender de Optuna (ruling de Task 10).
+TUNE_METHODS = ('miss_forest', 'mice', 'soft_impute', 'gain')
+
+# Configuración por defecto del benchmark OLA: k=5 con distancia Euclidiana,
+# MICE RF 10 iteraciones y AE de 2 capas con θ=1,75, latente θ²·pₜ,
+# AdamW lr=0,01, wd=0,01 y early stopping de 10. Es la configuración de toda
+# la matriz cuando no se tunnea (Task 10).
+OLA_CONFIG = {
+    'k': 5,
+    'knn_metric': 'nan_euclidean',
+    'mice_rf_max_iter': 10,
+    'mice_max_iter': 10,
+    'ae_layers': 2,
+    'ae_theta': 1.75,
+    'ae_optimizer': 'AdamW',
+    'ae_lr': 0.01,
+    'ae_weight_decay': 0.01,
+    'ae_early_stopping': 10,
+    'ae_epochs': 50,
+    'device': 'auto',
+}
+
+_DEEP_DEFAULTS = {
+    'layers': OLA_CONFIG['ae_layers'],
+    'theta': OLA_CONFIG['ae_theta'],
+    'epochs': OLA_CONFIG['ae_epochs'],
+    'lr': OLA_CONFIG['ae_lr'],
+    'weight_decay': OLA_CONFIG['ae_weight_decay'],
+    'early_stopping': OLA_CONFIG['ae_early_stopping'],
+    'device': OLA_CONFIG['device'],
+}
+
+# Parámetros por método usados por _build_imputer_with_params y por
+# tune_with_optuna cuando Optuna no está disponible.
+DEFAULT_PARAMS = {
+    'mean_mode': {},
+    'hotdeck_knn': {'k': OLA_CONFIG['k']},
+    'decision_tree': {'max_depth': 6, 'max_iter': 3},
+    'svm': {'C': 1.0, 'max_iter': 3},
+    'mlp': {'hidden_layer_sizes': (64,), 'mlp_max_iter': 200, 'max_iter': 3},
+    'miss_forest': {'n_estimators': 30, 'max_iter': OLA_CONFIG['mice_rf_max_iter'], 'n_jobs': 2},
+    'bagging_svm': {'n_estimators': 10, 'C': 1.0, 'max_iter': 3},
+    'bagging_mlp': {'n_estimators': 5, 'mlp_max_iter': 100, 'max_iter': 2},
+    'boosting': {'n_estimators': 100, 'learning_rate': 0.1, 'max_iter': 3},
+    'mice': {'max_iter': 3, 'sample_posterior': False, 'n_nearest_features': None},
+    'soft_impute': {'max_iters': 100, 'threshold': 1e-3},
+    'gain': {'epochs': 100, 'batch_size': 256, 'hint_rate': 0.9, 'alpha': 100, 'lr': 1e-3},
+    'autoencoder': dict(_DEEP_DEFAULTS),
+    'transformer': dict(_DEEP_DEFAULTS),
+    'tabnet': dict(_DEEP_DEFAULTS),
+}
+
+# Espacios de búsqueda por método para el objective() de tune_with_optuna.
+# Cada entrada es (nombre, tipo de suggest, args extra, kwargs).
+_DEEP_SPACE = (
+    ('lr', 'float', (1e-3, 1e-1), {'log': True}),
+    ('weight_decay', 'float', (1e-4, 1e-1), {'log': True}),
+    ('epochs', 'int', (10, 100), {}),
+)
+SEARCH_SPACES = {
+    'mean_mode': (),
+    'hotdeck_knn': (),
+    'decision_tree': (('max_depth', 'int', (2, 12), {}),
+                      ('max_iter', 'int', (2, 5), {})),
+    'svm': (('C', 'float', (0.1, 10.0), {'log': True}),
+            ('max_iter', 'int', (2, 5), {})),
+    'mlp': (('hidden_layer_sizes', 'categorical', ([(32,), (64,), (64, 32)],), {}),
+            ('mlp_max_iter', 'int', (50, 300), {}),
+            ('max_iter', 'int', (2, 5), {})),
+    'miss_forest': (('n_estimators', 'int', (10, 100), {}),
+                    ('max_iter', 'int', (2, OLA_CONFIG['mice_rf_max_iter']), {})),
+    'bagging_svm': (('n_estimators', 'int', (5, 20), {}),
+                    ('C', 'float', (0.1, 10.0), {'log': True}),
+                    ('max_iter', 'int', (2, 5), {})),
+    'bagging_mlp': (('n_estimators', 'int', (3, 10), {}),
+                    ('mlp_max_iter', 'int', (50, 200), {}),
+                    ('max_iter', 'int', (2, 5), {})),
+    'boosting': (('n_estimators', 'int', (50, 300), {}),
+                 ('learning_rate', 'float', (0.01, 0.3), {'log': True}),
+                 ('max_iter', 'int', (2, 5), {})),
+    'mice': (('max_iter', 'int', (2, 10), {}),
+             ('sample_posterior', 'categorical', ([False, True],), {}),
+             ('n_nearest_features', 'categorical', ([None, 2, 3, 5],), {})),
+    'soft_impute': (('max_iters', 'int', (10, 150), {}),
+                    ('threshold', 'float', (1e-4, 1e-2), {'log': True})),
+    'gain': (('epochs', 'int', (20, 150), {}),
+             ('batch_size', 'categorical', ([64, 128, 256, 512],), {}),
+             ('hint_rate', 'float', (0.7, 0.95), {}),
+             ('alpha', 'float', (10, 200), {}),
+             ('lr', 'float', (1e-4, 1e-2), {'log': True})),
+    'autoencoder': _DEEP_SPACE,
+    'transformer': _DEEP_SPACE,
+    'tabnet': _DEEP_SPACE,
+}
+
+
+def is_transductive(method_name=None, imputer=None):
+    """Consulta el catálogo por nombre o la marca ``transductive`` de la instancia."""
+    if method_name is not None:
+        return str(method_name).lower() in TRANSDUCTIVE_METHODS
+    return bool(getattr(imputer, 'transductive', False))
+
+
+def ae_latent_dim(n_features, theta=OLA_CONFIG['ae_theta']):
+    """Dimensión latente del autoencoder del OLA: θ²·pₜ."""
+    return max(1, int(theta ** 2 * n_features))
 
 
 class SafeMinMaxScaler(MinMaxScaler):
@@ -90,6 +230,8 @@ class GAIN:
     """Implementación básica de GAIN (Generative Adversarial Imputation Nets).
     Asume entradas normalizadas en [0,1].
     """
+    transductive = True  # catálogo TRANSDUCTIVE_METHODS
+
     def __init__(self, batch_size=128, hint_rate=0.9, alpha=100, epochs=100, lr=1e-3, seed=42):
         self.batch_size = batch_size
         self.hint_rate = hint_rate
@@ -220,6 +362,8 @@ class SoftImputeCustom(BaseEstimator, TransformerMixin):
     """Implementación de SoftImpute usando SVD minimization.
     Compatible con scikit-learn moderno y sin dependencias desactualizadas.
     """
+    transductive = True  # catálogo TRANSDUCTIVE_METHODS
+
     def __init__(self, max_iters=100, threshold=1e-3, verbose=False):
         self.max_iters = max_iters
         self.threshold = threshold
@@ -290,6 +434,8 @@ class MissForestWrapper(BaseEstimator, TransformerMixin):
     """Wrapper para MissForest que usa RandomForestRegressor directamente.
     Esto evita problemas de compatibilidad con librerías desactualizadas.
     """
+    transductive = True  # catálogo TRANSDUCTIVE_METHODS
+
     def __init__(self, n_estimators=30, max_iter=3, random_state=42, n_jobs=2):
         from sklearn.ensemble import RandomForestRegressor
         self.n_estimators = n_estimators
@@ -354,6 +500,220 @@ class MissForestWrapper(BaseEstimator, TransformerMixin):
     def transform(self, X):
         return self.fit_transform(X)
 
+
+def column_fill_values(X):
+    """Media para columnas continuas y moda para dummies 0/1, sin mirar los NaN."""
+    X = np.asarray(X, dtype=np.float64)
+    fills = np.zeros(X.shape[1])
+    for j in range(X.shape[1]):
+        observed = X[:, j][~np.isnan(X[:, j])]
+        if observed.size == 0:
+            continue
+        if np.all(np.isin(observed, (0.0, 1.0))):
+            values, counts = np.unique(observed, return_counts=True)
+            fills[j] = values[np.argmax(counts)]
+        else:
+            fills[j] = observed.mean()
+    return fills
+
+
+class MeanModeImputer(BaseEstimator, TransformerMixin):
+    """Línea base única: media/moda plegadas (C18, C21); conserva lo observado."""
+    transductive = False
+
+    def fit(self, X, y=None):
+        self.fill_values_ = column_fill_values(X)
+        return self
+
+    def transform(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        return np.where(np.isnan(X), self.fill_values_, X)
+
+
+def resolve_torch_device(device=None):
+    """Dispositivo explícito para los modelos Torch (importación diferida).
+
+    No toca ``tf.config.experimental.set_memory_growth``: la configuración de
+    TensorFlow vive en imputation_experiment_optuna.py. Devuelve None si torch
+    no está instalado, para que el adaptador use su fallback numpy (esta
+    máquina no tiene GPU ni las dependencias pesadas).
+    """
+    device = device or OLA_CONFIG['device']
+    if device != 'auto':
+        return device
+    try:
+        import torch
+    except ImportError:
+        return None
+    return 'cuda' if torch.cuda.is_available() else 'cpu'
+
+
+class TorchModelImputer(BaseEstimator, TransformerMixin):
+    """Base de autoencoder/transformer/tabnet: entrenamiento en Torch con
+    AdamW (lr, weight_decay) y early stopping de la OLA_CONFIG.
+
+    torch se importa de forma diferida dentro de fit(): el módulo y el catálogo
+    de 15 métodos se pueden importar sin GPU ni dataset real. Si torch no está
+    disponible, se usa el relleno por media/moda por columna; la instalación y
+    la GPU se verifican en la máquina destino (Task 10).
+    """
+    transductive = True  # catálogo TRANSDUCTIVE_METHODS
+
+    def __init__(self, layers=2, theta=1.75, epochs=50,
+                 lr=0.01, weight_decay=0.01, early_stopping=10,
+                 seed=42, device=None):
+        self.layers = layers
+        self.theta = theta
+        self.epochs = epochs
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.early_stopping = early_stopping
+        self.seed = seed
+        self.device = device
+
+    def _build_model(self, torch, n_features):
+        raise NotImplementedError
+
+    def fit(self, X, y=None):
+        X = np.asarray(X, dtype=np.float64)
+        self.fill_values_ = column_fill_values(X)
+        self.model_ = None
+        self.device_ = resolve_torch_device(self.device)
+        if self.device_ is None:
+            print(f'{type(self).__name__}: torch no disponible; fallback media/moda '
+                  '(instalar y verificar GPU en la máquina destino)')
+            return self
+        import torch
+        torch.manual_seed(self.seed)
+        model = self._build_model(torch, X.shape[1]).to(self.device_)
+        optimizer_cls = getattr(torch.optim, OLA_CONFIG['ae_optimizer'])
+        optimizer = optimizer_cls(model.parameters(), lr=self.lr,
+                                  weight_decay=self.weight_decay)
+        observed = (~np.isnan(X)).astype('float32')
+        X0 = np.where(observed, X, self.fill_values_).astype('float32')
+        tensor = torch.tensor(X0, device=self.device_)
+        mask = torch.tensor(observed, device=self.device_)
+        best_loss, patience = np.inf, 0
+        model.train()
+        for _ in range(self.epochs):
+            # Denoising: se ocultan celdas observadas y se reconstruyen las originales.
+            corrupted = torch.where((torch.rand_like(tensor) < 0.1) & mask.bool(),
+                                    torch.zeros_like(tensor), tensor)
+            loss = ((model(corrupted) - tensor) ** 2 * mask).sum() / mask.sum().clamp(min=1)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            value = float(loss.detach().cpu())
+            if value < best_loss - 1e-8:
+                best_loss, patience = value, 0
+            else:
+                patience += 1
+                if patience >= self.early_stopping:
+                    break
+        self.model_ = model
+        return self
+
+    def transform(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        mask = np.isnan(X)
+        out = np.where(mask, self.fill_values_, X)
+        if self.model_ is not None:
+            import torch
+            with torch.no_grad():
+                pred = self.model_(torch.tensor(out.astype('float32'),
+                                                device=self.device_)).cpu().numpy()
+            out = np.where(mask, pred, out)
+        return out
+
+
+class AutoencoderImputer(TorchModelImputer):
+    """DAE/VAE agrupados en `autoencoder`: 2 capas, latente θ²·pₜ."""
+
+    def _build_model(self, torch, n_features):
+        latent = ae_latent_dim(n_features, self.theta)
+        modules = []
+        dim = n_features
+        for _ in range(max(2, self.layers)):
+            modules.extend([torch.nn.Linear(dim, latent), torch.nn.ReLU()])
+            dim = latent
+        modules.append(torch.nn.Linear(dim, n_features))
+        return torch.nn.Sequential(*modules)
+
+
+class TransformerImputer(TorchModelImputer):
+    """Transformer sobre las pₜ columnas como secuencia de un token."""
+
+    def _build_model(self, torch, n_features):
+        latent = ae_latent_dim(n_features, self.theta)
+
+        class _FeatureTransformer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layer = torch.nn.TransformerEncoderLayer(
+                    d_model=n_features, nhead=1, dim_feedforward=latent,
+                    batch_first=True)
+
+            def forward(self, x):
+                return self.layer(x.unsqueeze(1)).squeeze(1)
+
+        return _FeatureTransformer()
+
+
+class TabNetImputer(TorchModelImputer):
+    """Adaptador TabNet: MLP con compuerta mientras pytorch-tabnet no esté
+    instalado; su instalación se verifica en la máquina destino (Task 10)."""
+
+    def _build_model(self, torch, n_features):
+        latent = ae_latent_dim(n_features, self.theta)
+
+        class _Gated(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.features = torch.nn.Linear(n_features, latent)
+                self.gate = torch.nn.Linear(n_features, latent)
+                self.out = torch.nn.Linear(latent, n_features)
+
+            def forward(self, x):
+                return self.out(torch.relu(self.features(x))
+                                * torch.sigmoid(self.gate(x)))
+
+        return _Gated()
+
+
+def _deep_imputer(imputer_cls, cfg, random_state):
+    """Aplica la configuración OLA del autoencoder a los 3 modelos Torch."""
+    return imputer_cls(
+        layers=cfg.get('layers', OLA_CONFIG['ae_layers']),
+        theta=cfg.get('theta', OLA_CONFIG['ae_theta']),
+        epochs=cfg.get('epochs', OLA_CONFIG['ae_epochs']),
+        lr=cfg.get('lr', OLA_CONFIG['ae_lr']),
+        weight_decay=cfg.get('weight_decay', OLA_CONFIG['ae_weight_decay']),
+        early_stopping=cfg.get('early_stopping', OLA_CONFIG['ae_early_stopping']),
+        seed=cfg.get('seed', random_state),
+        device=cfg.get('device', OLA_CONFIG['device']),
+    )
+
+
+def _boosting_estimator(cfg, random_state):
+    """xgboost/lightgbm con importación diferida; fallback a sklearn aquí."""
+    n_estimators = cfg.get('n_estimators', 100)
+    learning_rate = cfg.get('learning_rate', 0.1)
+    try:
+        from xgboost import XGBRegressor
+        return XGBRegressor(n_estimators=n_estimators, learning_rate=learning_rate,
+                            random_state=random_state, n_jobs=2, verbosity=0)
+    except ImportError:
+        pass
+    try:
+        from lightgbm import LGBMRegressor
+        return LGBMRegressor(n_estimators=n_estimators, learning_rate=learning_rate,
+                             random_state=random_state, n_jobs=2, verbose=-1)
+    except ImportError:
+        pass
+    return GradientBoostingRegressor(n_estimators=n_estimators,
+                                     learning_rate=learning_rate,
+                                     random_state=random_state)
+
 # Clase principal para el experimento de imputación
 
 class ImputationExperiment:
@@ -371,68 +731,12 @@ class ImputationExperiment:
         self.setup_imputers()
         
     def setup_imputers(self):
-        """Configura los métodos de imputación a evaluar."""
+        """Configura el catálogo de 15 métodos con la OLA_CONFIG por defecto."""
         print("ImputationExperiment -Setting up Imputers")
-        # Imputadores simples
-        self.imputation_methods['mean'] = SimpleImputer(strategy='mean')
-        self.imputation_methods['median'] = SimpleImputer(strategy='median')
-        self.imputation_methods['most_frequent'] = SimpleImputer(strategy='most_frequent')
-        
-        # # KNN Imputer
-        # self.imputation_methods['knn_3'] = KNNImputer(
-        #         n_neighbors=3,
-        #         weights='uniform',       # más rápido que 'distance'
-        #         metric='nan_euclidean',  # el default, pero explícito
-        #         add_indicator=False   # evita crear columnas extra
-        #     )
-        # self.imputation_methods['knn_5'] = KNNImputer(
-        #         n_neighbors=5, 
-        #         weights='uniform',       # más rápido que 'distance'
-        #         metric='nan_euclidean',  # el default, pero explícito
-        #         add_indicator=False    # evita crear columnas extra
-        #         # algorithm='kd_tree',     # o 'ball_tree'; evita 'brute'
-        #         # leaf_size=40             # mayor leaf_size → menos ramas, más rápido (pero menos preciso)
-        #     )
-        # self.imputation_methods['knn_7'] = KNNImputer(
-        #         n_neighbors=7,
-        #         weights='uniform',       # más rápido que 'distance'
-        #         metric='nan_euclidean',  # el default, pero explícito
-        #         add_indicator=False     # evita crear columnas extra
-        #         # algorithm='kd_tree',     # o 'ball_tree'; evita 'brute'
-        #         # leaf_size=40             # mayor leaf_size → menos ramas, más rápido (pero menos preciso)
-        #     )
-        
-        # Iterative Imputer (MICE)
-        # self.imputation_methods['mice_rf'] = IterativeImputer(
-        #     estimator=RandomForestRegressor(n_estimators=100, random_state=self.random_state),
-        #     random_state=self.random_state,
-        #     max_iter=10
-        # )
-        
-        self.imputation_methods['mice_hgb'] = IterativeImputer(
-            estimator=BayesianRidge(),
-            max_iter=3,
-            random_state=self.random_state,
-            sample_posterior=False,  # importante: reduce RAM
-            n_nearest_features=None   # no uses esta opción a menos que sea necesario
-        )
-        
-        # self.imputation_methods['miss_forest'] = MissForest(
-        #     max_iter=3, 
-        #     early_stopping = True
-        # )
-        
-        self.imputation_methods['miss_forest'] = MissForestWrapper(
-            n_estimators=30,
-            max_iter=3,
-            random_state=self.random_state,
-            n_jobs=2
-        )
-
-        self.imputation_methods['gain'] = GAIN(epochs=100, batch_size=256, hint_rate=0.9, alpha=100, lr=1e-3)
-        self.imputation_methods['soft_impute'] = SoftImputeCustom(max_iters=100, threshold=1e-3, verbose=False)
-        # self.imputation_methods['soft_impute_extra'] = SoftImpute(max_iters=100, verbose=0)
-        
+        self.imputation_methods = {
+            name: self._build_imputer_with_params(name, {})
+            for name in METHOD_REGISTRY
+        }
         print(f"ImputationExperiment:setup_imputers - Configurados {len(self.imputation_methods)} métodos de imputación")
         print(f"ImputationExperiment:setup_imputers - Listado de metodos de imputación:{list(self.imputation_methods.keys())}")
         
@@ -462,8 +766,8 @@ class ImputationExperiment:
         
         fold_results = []
 
-        # Determinar si el imputador es transductivo (no tiene fit/transform separados)
-        is_transductive = isinstance(imputer, (GAIN, SoftImputeCustom, MissForestWrapper))
+        # Transductividad consultada al catálogo (no hay isinstance hardcodeados)
+        transductive = is_transductive(method_name)
         
         for fold_idx, (train_idx, val_idx) in enumerate(cv_splitter.split(X, y)):
             # X_..._fold contiene los datos CON valores faltantes
@@ -471,8 +775,8 @@ class ImputationExperiment:
             # y_..._fold contiene los datos originales COMPLETOS (ground truth)
             y_train_fold, y_val_fold = y[train_idx], y[val_idx]
             
-            if is_transductive:
-                # --- Caso especial: métodos transductivos (GAIN, SoftImpute) ---
+            if transductive:
+                # --- Caso especial: métodos del catálogo TRANSDUCTIVE_METHODS ---
                 scaler = SafeMinMaxScaler()
                 # Ajustar el escalador SOLO con los datos de entrenamiento
                 X_train_scaled = scaler.fit_transform(X_train_fold)
@@ -568,9 +872,22 @@ class ImputationExperiment:
 
         return X[complete_rows_mask]
     
+    def _iterative_imputer(self, estimator, cfg):
+        """IterativeImputer para los métodos de regresión (sin Optuna de por medio)."""
+        return IterativeImputer(
+            estimator=estimator,
+            max_iter=cfg.get('max_iter', OLA_CONFIG['mice_max_iter']),
+            random_state=cfg.get('random_state', self.random_state),
+            initial_strategy='mean',
+            sample_posterior=cfg.get('sample_posterior', False),
+            n_nearest_features=cfg.get('n_nearest_features', None)
+        )
+
     def _build_imputer_with_params(self, method_name, params):
         """
         Construye una instancia de imputador con parámetros específicos.
+        Los valores por defecto son los de OLA_CONFIG/DEFAULT_PARAMS, de modo
+        que la matriz completa se puede ejecutar sin depender de Optuna.
         
         Args:
             method_name: Nombre del método
@@ -580,46 +897,82 @@ class ImputationExperiment:
             Imputador instanciado
         """
         method_name_lower = method_name.lower()
-        
-        if method_name_lower == 'mean':
-            return SimpleImputer(strategy='mean')
-        elif method_name_lower == 'median':
-            return SimpleImputer(strategy='median')
-        elif method_name_lower == 'most_frequent':
-            return SimpleImputer(strategy='most_frequent')
-        elif method_name_lower == 'miss_forest':
-            from sklearn.ensemble import RandomForestRegressor
-            return MissForestWrapper(
-                n_estimators=params.get('n_estimators', 30),
-                max_iter=params.get('max_iter', 3),
-                random_state=params.get('random_state', self.random_state),
-                n_jobs=params.get('n_jobs', 2)
+        cfg = dict(DEFAULT_PARAMS.get(method_name_lower, {}))
+        cfg.update(params or {})
+        rs = cfg.get('random_state', self.random_state)
+
+        if method_name_lower == 'mean_mode':
+            return MeanModeImputer()
+        elif method_name_lower == 'hotdeck_knn':
+            return KNNImputer(
+                n_neighbors=cfg.get('k', OLA_CONFIG['k']),
+                weights='uniform',
+                metric=OLA_CONFIG['knn_metric'],  # Euclidiana
+                add_indicator=False
             )
-        elif method_name_lower == 'mice_hgb':
+        elif method_name_lower == 'decision_tree':
+            return self._iterative_imputer(
+                DecisionTreeRegressor(max_depth=cfg.get('max_depth', 6), random_state=rs), cfg)
+        elif method_name_lower == 'svm':
+            return self._iterative_imputer(SVR(C=cfg.get('C', 1.0)), cfg)
+        elif method_name_lower == 'mlp':
+            return self._iterative_imputer(MLPRegressor(
+                hidden_layer_sizes=cfg.get('hidden_layer_sizes', (64,)),
+                max_iter=cfg.get('mlp_max_iter', 200),
+                alpha=cfg.get('alpha', 0.01),
+                random_state=rs), cfg)
+        elif method_name_lower == 'miss_forest':
+            return MissForestWrapper(
+                n_estimators=cfg.get('n_estimators', 30),
+                max_iter=cfg.get('max_iter', OLA_CONFIG['mice_rf_max_iter']),
+                random_state=rs,
+                n_jobs=cfg.get('n_jobs', 2)
+            )
+        elif method_name_lower == 'bagging_svm':
+            return self._iterative_imputer(BaggingRegressor(
+                estimator=SVR(C=cfg.get('C', 1.0)),
+                n_estimators=cfg.get('n_estimators', 10),
+                random_state=rs), cfg)
+        elif method_name_lower == 'bagging_mlp':
+            return self._iterative_imputer(BaggingRegressor(
+                estimator=MLPRegressor(hidden_layer_sizes=(32,),
+                                       max_iter=cfg.get('mlp_max_iter', 100),
+                                       random_state=rs),
+                n_estimators=cfg.get('n_estimators', 5),
+                random_state=rs), cfg)
+        elif method_name_lower == 'boosting':
+            return self._iterative_imputer(_boosting_estimator(cfg, rs), cfg)
+        elif method_name_lower == 'mice':
             return IterativeImputer(
                 estimator=BayesianRidge(),
-                max_iter=params.get('max_iter', 3),
-                random_state=params.get('random_state', self.random_state),
-                sample_posterior=params.get('sample_posterior', False),
-                n_nearest_features=params.get('n_nearest_features', None)
-            )
-        elif method_name_lower == 'gain':
-            return GAIN(
-                epochs=params.get('epochs', 100),
-                batch_size=params.get('batch_size', 256),
-                hint_rate=params.get('hint_rate', 0.9),
-                alpha=params.get('alpha', 100),
-                lr=params.get('lr', 1e-3),
-                seed=params.get('seed', self.random_state)
+                max_iter=cfg.get('max_iter', 3),
+                random_state=rs,
+                sample_posterior=cfg.get('sample_posterior', False),  # reduce RAM
+                n_nearest_features=cfg.get('n_nearest_features', None)
             )
         elif method_name_lower == 'soft_impute':
             return SoftImputeCustom(
-                max_iters=params.get('max_iters', 100),
-                threshold=params.get('threshold', 1e-3),
+                max_iters=cfg.get('max_iters', 100),
+                threshold=cfg.get('threshold', 1e-3),
                 verbose=False
             )
+        elif method_name_lower == 'gain':
+            return GAIN(
+                epochs=cfg.get('epochs', 100),
+                batch_size=cfg.get('batch_size', 256),
+                hint_rate=cfg.get('hint_rate', 0.9),
+                alpha=cfg.get('alpha', 100),
+                lr=cfg.get('lr', 1e-3),
+                seed=cfg.get('seed', rs)
+            )
+        elif method_name_lower == 'autoencoder':
+            return _deep_imputer(AutoencoderImputer, cfg, rs)
+        elif method_name_lower == 'transformer':
+            return _deep_imputer(TransformerImputer, cfg, rs)
+        elif method_name_lower == 'tabnet':
+            return _deep_imputer(TabNetImputer, cfg, rs)
         else:
-            # Fallback: devolver el configurado por defecto
+            # Fallback: devolver el configurado por defecto (métodos heredados).
             if method_name in self.imputation_methods:
                 return copy.deepcopy(self.imputation_methods[method_name])
             return SimpleImputer(strategy='mean')
@@ -639,8 +992,8 @@ class ImputationExperiment:
         Returns:
             dict con mse, mae, r2
         """
-        # Determinar si es transductivo
-        is_transductive = isinstance(imputer, (GAIN, SoftImputeCustom, MissForestWrapper))
+        # Catálogo de transductividad (la instancia marca su propia familia)
+        transductive = is_transductive(imputer=imputer)
         
         if scaler_fitted is not None:
             X_m_scaled = scaler_fitted.transform(X_missing)
@@ -650,7 +1003,7 @@ class ImputationExperiment:
             y_gt_scaled = y_ground_truth.copy()
         
         # Imputar
-        if is_transductive:
+        if transductive:
             try:
                 X_imp_scaled = imputer.fit_transform(X_m_scaled)
             except Exception:
@@ -965,18 +1318,8 @@ class ImputationExperiment:
         """
         if not OPTUNA_AVAILABLE:
             print("Optuna no está disponible. Usando parámetros por defecto.")
-            # Devolver params por defecto según método
-            defaults = {}
-            if method_name.lower() == 'miss_forest':
-                defaults = {'n_estimators': 30, 'max_iter': 3, 'random_state': self.random_state, 'n_jobs': 2}
-            elif method_name.lower() == 'mice_hgb':
-                defaults = {'max_iter': 3, 'sample_posterior': False, 'n_nearest_features': None}
-            elif method_name.lower() == 'gain':
-                defaults = {'epochs': 100, 'batch_size': 256, 'hint_rate': 0.9, 'alpha': 100, 'lr': 1e-3, 'seed': self.random_state}
-            elif method_name.lower() == 'soft_impute':
-                defaults = {'max_iters': 100, 'threshold': 1e-3}
-            else:
-                defaults = {}
+            # Configuración OLA por método (DEFAULT_PARAMS), sin depender de Optuna.
+            defaults = dict(DEFAULT_PARAMS.get(method_name.lower(), {}))
             return defaults, np.inf if metric != 'r2' else -np.inf
         
         rs = random_state if random_state is not None else self.random_state
@@ -985,40 +1328,16 @@ class ImputationExperiment:
         def objective(trial):
             params = {}
             method_name_lower = method_name.lower()
-            
-            if method_name_lower == 'miss_forest':
-                params = {
-                    'n_estimators': trial.suggest_int('n_estimators', 10, 100),
-                    'max_iter': trial.suggest_int('max_iter', 2, 5),
-                    'random_state': rs,
-                    'n_jobs': 2
-                }
-            elif method_name_lower == 'mice_hgb':
-                params = {
-                    'max_iter': trial.suggest_int('max_iter', 2, 10),
-                    'sample_posterior': trial.suggest_categorical('sample_posterior', [False, True]),
-                    'n_nearest_features': trial.suggest_categorical('n_nearest_features', [None, 2, 3, 5])
-                }
-            elif method_name_lower == 'gain':
-                params = {
-                    'epochs': trial.suggest_int('epochs', 20, 150),
-                    'batch_size': trial.suggest_categorical('batch_size', [64, 128, 256, 512]),
-                    'hint_rate': trial.suggest_float('hint_rate', 0.7, 0.95),
-                    'alpha': trial.suggest_float('alpha', 10, 200),
-                    'lr': trial.suggest_float('lr', 1e-4, 1e-2, log=True),
-                    'seed': rs
-                }
-            elif method_name_lower == 'soft_impute':
-                params = {
-                    'max_iters': trial.suggest_int('max_iters', 10, 150),
-                    'threshold': trial.suggest_float('threshold', 1e-4, 1e-2, log=True)
-                }
-            else:
-                params = {}
-            
+            # Espacio de búsqueda por método (SEARCH_SPACES): una rama por clave
+            # del catálogo, sin cadenas if/elif duplicadas.
+            for pname, kind, args, kwargs in SEARCH_SPACES.get(method_name_lower, ()):
+                params[pname] = getattr(trial, f'suggest_{kind}')(pname, *args, **kwargs)
+            params['random_state'] = rs
+            params['seed'] = rs
+
             # Evaluar con CV interno
             fold_scores = []
-            is_transductive = method_name_lower in ['gain', 'soft_impute', 'miss_forest']
+            transductive = is_transductive(method_name_lower)
             
             for tr_idx, val_idx in inner_cv.split(X_train_missing, y_train_ground_truth):
                 X_tr_f = X_train_missing[tr_idx]
@@ -1029,7 +1348,7 @@ class ImputationExperiment:
                 imputer_trial = self._build_imputer_with_params(method_name, params)
                 scaler = SafeMinMaxScaler()
                 
-                if is_transductive:
+                if transductive:
                     # Ajustar scaler solo con train para evitar fuga de información.
                     X_tr_f_s = scaler.fit_transform(X_tr_f)
                     X_val_f_s = scaler.transform(X_val_f)
@@ -1134,7 +1453,7 @@ class ImputationExperiment:
             n_repeats: Nº repeticiones (5–30 según coste)
             inner_cv_splits: Nº folds internos (5)
             n_trials_optuna: Nº trials Optuna
-            tune_methods: Lista de métodos a tunear. Si None, tunear ['miss_forest', 'mice_hgb', 'gain', 'soft_impute']
+            tune_methods: Lista de métodos a tunear. Si None, TUNE_METHODS ('miss_forest', 'mice', 'soft_impute', 'gain')
             metric: Métrica objetivo para Optuna ('mse','mae','r2')
             random_state: Semilla base
             mechanism: MCAR, MAR, MNAR o SME (esquemas del OLA §2.3 + PYME)
@@ -1158,7 +1477,7 @@ class ImputationExperiment:
             raise ValueError("No se encontraron registros completamente observados")
         
         if tune_methods is None:
-            tune_methods = ['miss_forest', 'mice_hgb', 'gain', 'soft_impute']
+            tune_methods = list(TUNE_METHODS)
         
         # Métodos a evaluar (tuneados) + mantener simples sin tune? evaluar también simples con params por defecto
         methods_to_eval = list(self.imputation_methods.keys())
@@ -1236,24 +1555,10 @@ class ImputationExperiment:
                         # Reentrenar con TODO train70 usando best_params
                         imputer_final = self._build_imputer_with_params(mname, best_params)
                     else:
-                        # Usar params por defecto
+                        # Usar params por defecto (OLA_CONFIG)
                         imputer_final = self._build_imputer_with_params(mname, {})
                     
                     # Ajustar y evaluar en test30 (solo sobre NaN)
-                    is_transductive = isinstance(imputer_final, (GAIN, SoftImputeCustom, MissForestWrapper))
-                    scaler_te = SafeMinMaxScaler()
-                    if is_transductive:
-                        X_tr_m_s = scaler_te.fit_transform(X_tr_miss)
-                        X_te_m_s = scaler_te.transform(X_te_miss)
-                        y_te_f_s = scaler_te.transform(y_te_full)
-                        X_te_imp_s = imputer_final.fit_transform(X_tr_m_s)  # fit sobre todo train escalado?
-                        # Mejor: para transductivos, aplicar fit_transform sobre train completo escalado
-                        # pero necesitamos imputar test; el wrapper/GAIN hacen fit_transform global
-                        # reconstruimos: entrenar sobre train escalado "completo"? 
-                        # estrategia: ajustar imputador sobre train escalado (fit_transform) para obtener estado? 
-                        # pero transductivos: aplicamos fit_transform sobre train escalado y transformamos test
-                        pass  # manejamos abajo
-                    # Evaluación final
                     res_te = self._evaluate_final_holdout(imputer_final, X_tr_miss, X_te_miss, y_te_full)
                     results_by_repeat[mname].append(res_te)
                     print(f"TEST {metric}: {res_te.get(metric, np.nan):.4f} | MSE={res_te['mse']:.4f} MAE={res_te['mae']:.4f} R²={res_te['r2']:.4f}")
@@ -1304,19 +1609,19 @@ class ImputationExperiment:
         """
         Reentrena con TODO train70 y evalúa en test30.
         - Para no transductivos (SimpleImputer, IterativeImputer): fit pipeline completo sobre train70 -> transform test30
-        - Para transductivos (GAIN, SoftImputeCustom, MissForestWrapper): ajustar sobre train70 escalado (fit_transform) 
+        - Para transductivos (catálogo TRANSDUCTIVE_METHODS): ajustar sobre train70 escalado (fit_transform) 
           para obtener imputación consistente? luego transformar test30. 
           Estrategia: escalar train/test con scaler ajustado en train; para transductivos aplicamos fit_transform sobre train escalado
           y luego transformamos test escalado con el mismo imputador? Algunos transductivos no tienen transform separado puro;
           usamos fit_transform sobre test escalado tras haber sido "entrenado" conceptualmente con train.
         """
-        is_transductive = isinstance(imputer_final, (GAIN, SoftImputeCustom, MissForestWrapper))
+        transductive = is_transductive(imputer=imputer_final)
         scaler = SafeMinMaxScaler()
         X_tr_m_s = scaler.fit_transform(X_tr_miss)
         X_te_m_s = scaler.transform(X_te_miss)
         y_te_f_s = scaler.transform(y_te_full)
         
-        if is_transductive:
+        if transductive:
             # Para mantener coherencia: aplicar fit_transform sobre train escalado (refit con todo train)
             try:
                 _ = imputer_final.fit_transform(X_tr_m_s)
