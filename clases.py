@@ -78,7 +78,7 @@ TRANSDUCTIVE_METHODS = frozenset(
 TUNE_METHODS = ('miss_forest', 'mice', 'soft_impute', 'gain')
 
 # Configuración por defecto del benchmark OLA: k=5 con distancia Euclidiana,
-# MICE RF 10 iteraciones y AE de 2 capas con θ=1,75, latente θ²·pₜ,
+# MICE RF 10 iteraciones y AE de 2 capas con θ=1,75, latente θ²·pₜ = p,
 # AdamW lr=0,01, wd=0,01 y early stopping de 10. Es la configuración de toda
 # la matriz cuando no se tunnea (Task 10).
 OLA_CONFIG = {
@@ -88,21 +88,31 @@ OLA_CONFIG = {
     'mice_max_iter': 10,
     'ae_layers': 2,
     'ae_theta': 1.75,
+    'ae_variant': 'dae',           # 'dae' | 'vae' (DAE/VAE = autoencoder)
     'ae_optimizer': 'AdamW',
     'ae_lr': 0.01,
     'ae_weight_decay': 0.01,
     'ae_early_stopping': 10,
     'ae_epochs': 50,
+    'transformer_nhead': 4,        # atención multi-cabeza sobre p tokens
+    'tabnet_n_d': 8,
+    'tabnet_n_a': 8,
+    'tabnet_n_steps': 3,
     'device': 'auto',
 }
 
 _DEEP_DEFAULTS = {
     'layers': OLA_CONFIG['ae_layers'],
     'theta': OLA_CONFIG['ae_theta'],
+    'variant': OLA_CONFIG['ae_variant'],
     'epochs': OLA_CONFIG['ae_epochs'],
     'lr': OLA_CONFIG['ae_lr'],
     'weight_decay': OLA_CONFIG['ae_weight_decay'],
     'early_stopping': OLA_CONFIG['ae_early_stopping'],
+    'nhead': OLA_CONFIG['transformer_nhead'],
+    'tabnet_n_d': OLA_CONFIG['tabnet_n_d'],
+    'tabnet_n_a': OLA_CONFIG['tabnet_n_a'],
+    'tabnet_n_steps': OLA_CONFIG['tabnet_n_steps'],
     'device': OLA_CONFIG['device'],
 }
 
@@ -164,9 +174,9 @@ SEARCH_SPACES = {
              ('hint_rate', 'float', (0.7, 0.95), {}),
              ('alpha', 'float', (10, 200), {}),
              ('lr', 'float', (1e-4, 1e-2), {'log': True})),
-    'autoencoder': _DEEP_SPACE,
-    'transformer': _DEEP_SPACE,
-    'tabnet': _DEEP_SPACE,
+    'autoencoder': _DEEP_SPACE + (('variant', 'categorical', (['dae', 'vae'],), {}),),
+    'transformer': _DEEP_SPACE + (('nhead', 'categorical', ([2, 4, 8],), {}),),
+    'tabnet': _DEEP_SPACE + (('tabnet_n_steps', 'int', (2, 5), {}),),
 }
 
 
@@ -178,8 +188,75 @@ def is_transductive(method_name=None, imputer=None):
 
 
 def ae_latent_dim(n_features, theta=OLA_CONFIG['ae_theta']):
-    """Dimensión latente del autoencoder del OLA: θ²·pₜ."""
-    return max(1, int(theta ** 2 * n_features))
+    """Cuello de botella del autoencoder del OLA: pₜ = p/θ², tal que θ²·pₜ = p."""
+    return max(1, int(n_features / theta ** 2))
+
+
+def transformer_token_count(n_features):
+    """Un token por variable (p tokens), no una secuencia de un único token."""
+    return n_features
+
+
+def transformer_nhead(d_model, max_heads=OLA_CONFIG['transformer_nhead']):
+    """Mayor divisor de d_model <= max_heads (atención multi-cabeza válida)."""
+    for heads in range(min(max_heads, d_model), 0, -1):
+        if d_model % heads == 0:
+            return heads
+    return 1
+
+
+def transformer_d_model(n_features, nhead):
+    """d_model múltiplo de nhead, como exige nn.TransformerEncoderLayer."""
+    nhead = max(1, nhead)
+    return max(nhead, int(np.ceil(n_features / nhead)) * nhead)
+
+
+def transformer_attention_mask(observed, nhead):
+    """Máscara (N·nhead, p, p) con -inf en las CLAVES de variables ausentes.
+
+    Las consultas de todas las variables siguen activas (hay que imputarlas),
+    pero ninguna consulta atiende a una variable cuyo valor falta.
+    """
+    observed = np.asarray(observed, dtype=bool)
+    n_samples, p = observed.shape
+    mask = np.zeros((n_samples * nhead, p, p), dtype=np.float32)
+    for i in range(n_samples):
+        missing_keys = ~observed[i]
+        mask[i * nhead:(i + 1) * nhead, :, missing_keys] = -np.inf
+    return mask
+
+
+def import_torch_stack():
+    """Importa de forma DIFERIDA y con guardas el stack de los métodos deep.
+
+    Devuelve {'torch', 'pl', 'tabnet'}: torch (obligatorio), LightningModule de
+    pytorch-lightning y TabNetNoEmbeddings de pytorch-tabnet. Aquí no están
+    instalados → None, y los 3 métodos deep se degradan con aviso explícito;
+    en la máquina destino (requeriments.txt instalado) sí cambian lo que corre.
+    """
+    try:
+        import torch
+    except ImportError:
+        return {'torch': None, 'pl': None, 'tabnet': None}
+    stack = {'torch': torch, 'pl': None, 'tabnet': None}
+    try:
+        import pytorch_lightning as pl
+        stack['pl'] = pl
+    except ImportError:
+        pass
+    try:
+        from pytorch_tabnet.tab_network import TabNetNoEmbeddings
+        stack['tabnet'] = TabNetNoEmbeddings
+    except ImportError:
+        pass
+    return stack
+
+
+def _lightning_base(stack):
+    """pytorch-lightning aporta la clase base de los módulos cuando está."""
+    if stack['pl'] is not None:
+        return stack['pl'].LightningModule
+    return stack['torch'].nn.Module
 
 
 class SafeMinMaxScaler(MinMaxScaler):
@@ -530,21 +607,21 @@ class MeanModeImputer(BaseEstimator, TransformerMixin):
         return np.where(np.isnan(X), self.fill_values_, X)
 
 
-def resolve_torch_device(device=None):
+def resolve_torch_device(device=None, stack=None):
     """Dispositivo explícito para los modelos Torch (importación diferida).
 
     No toca ``tf.config.experimental.set_memory_growth``: la configuración de
     TensorFlow vive en imputation_experiment_optuna.py. Devuelve None si torch
-    no está instalado, para que el adaptador use su fallback numpy (esta
+    no está instalado, para que el adaptador degrade con aviso explícito (esta
     máquina no tiene GPU ni las dependencias pesadas).
     """
+    stack = stack if stack is not None else import_torch_stack()
+    torch = stack['torch']
+    if torch is None:
+        return None
     device = device or OLA_CONFIG['device']
     if device != 'auto':
         return device
-    try:
-        import torch
-    except ImportError:
-        return None
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
@@ -552,16 +629,18 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
     """Base de autoencoder/transformer/tabnet: entrenamiento en Torch con
     AdamW (lr, weight_decay) y early stopping de la OLA_CONFIG.
 
-    torch se importa de forma diferida dentro de fit(): el módulo y el catálogo
-    de 15 métodos se pueden importar sin GPU ni dataset real. Si torch no está
-    disponible, se usa el relleno por media/moda por columna; la instalación y
-    la GPU se verifican en la máquina destino (Task 10).
+    ``import_torch_stack`` se invoca dentro de fit(): el módulo y el catálogo
+    de 15 métodos se pueden importar sin GPU ni dataset real. Sin torch se usa
+    el relleno por media/moda por columna, una DEGRADACIÓN documentada (NO es
+    el método); la instalación y la GPU se verifican en destino (Task 10).
     """
     transductive = True  # catálogo TRANSDUCTIVE_METHODS
+    family = 'deep'
 
     def __init__(self, layers=2, theta=1.75, epochs=50,
                  lr=0.01, weight_decay=0.01, early_stopping=10,
-                 seed=42, device=None):
+                 seed=42, device=None, variant='dae', nhead=4,
+                 tabnet_n_d=8, tabnet_n_a=8, tabnet_n_steps=3):
         self.layers = layers
         self.theta = theta
         self.epochs = epochs
@@ -570,36 +649,53 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
         self.early_stopping = early_stopping
         self.seed = seed
         self.device = device
+        self.variant = variant
+        self.nhead = nhead
+        self.tabnet_n_d = tabnet_n_d
+        self.tabnet_n_a = tabnet_n_a
+        self.tabnet_n_steps = tabnet_n_steps
 
-    def _build_model(self, torch, n_features):
+    def _build_model(self, stack, n_features):
+        """Arquitectura real del método; la implementan las subclases."""
         raise NotImplementedError
+
+    def _forward(self, model, x, observed):
+        """Devuelve (reconstrucción, datos auxiliares para la pérdida)."""
+        return model(x), {}
+
+    def _loss(self, recon, aux, target, mask):
+        """MSE sobre celdas observadas; las subclases pueden añadir términos."""
+        return ((recon - target) ** 2 * mask).sum() / mask.sum().clamp(min=1)
 
     def fit(self, X, y=None):
         X = np.asarray(X, dtype=np.float64)
+        observed_np = ~np.isnan(X)
         self.fill_values_ = column_fill_values(X)
+        self.stack_ = import_torch_stack()
         self.model_ = None
-        self.device_ = resolve_torch_device(self.device)
+        self.device_ = resolve_torch_device(self.device, self.stack_)
         if self.device_ is None:
-            print(f'{type(self).__name__}: torch no disponible; fallback media/moda '
-                  '(instalar y verificar GPU en la máquina destino)')
+            print(f'[DEGRADACIÓN] {self.family}: sin torch en este entorno, '
+                  'NO se ejecuta el método (relleno media/moda por columna). '
+                  'Instalar requeriments.txt y verificar GPU en destino (Task 10).')
             return self
-        import torch
+        torch = self.stack_['torch']
         torch.manual_seed(self.seed)
-        model = self._build_model(torch, X.shape[1]).to(self.device_)
+        model = self._build_model(self.stack_, X.shape[1]).to(self.device_)
         optimizer_cls = getattr(torch.optim, OLA_CONFIG['ae_optimizer'])
         optimizer = optimizer_cls(model.parameters(), lr=self.lr,
                                   weight_decay=self.weight_decay)
-        observed = (~np.isnan(X)).astype('float32')
-        X0 = np.where(observed, X, self.fill_values_).astype('float32')
+        X0 = np.where(observed_np, X, self.fill_values_).astype('float32')
         tensor = torch.tensor(X0, device=self.device_)
-        mask = torch.tensor(observed, device=self.device_)
+        mask = torch.tensor(observed_np.astype('float32'), device=self.device_)
         best_loss, patience = np.inf, 0
         model.train()
         for _ in range(self.epochs):
             # Denoising: se ocultan celdas observadas y se reconstruyen las originales.
             corrupted = torch.where((torch.rand_like(tensor) < 0.1) & mask.bool(),
                                     torch.zeros_like(tensor), tensor)
-            loss = ((model(corrupted) - tensor) ** 2 * mask).sum() / mask.sum().clamp(min=1)
+            recon, aux = self._forward(model, corrupted, observed_np)
+            loss = self._loss(recon, aux, tensor, mask)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -610,63 +706,166 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
                 patience += 1
                 if patience >= self.early_stopping:
                     break
+        model.eval()
         self.model_ = model
         return self
 
     def transform(self, X):
         X = np.asarray(X, dtype=np.float64)
-        mask = np.isnan(X)
-        out = np.where(mask, self.fill_values_, X)
+        missing = np.isnan(X)
+        out = np.where(missing, self.fill_values_, X)
         if self.model_ is not None:
-            import torch
+            torch = self.stack_['torch']
             with torch.no_grad():
-                pred = self.model_(torch.tensor(out.astype('float32'),
-                                                device=self.device_)).cpu().numpy()
-            out = np.where(mask, pred, out)
+                recon, _ = self._forward(
+                    self.model_,
+                    torch.tensor(out.astype('float32'), device=self.device_),
+                    ~missing)
+                pred = recon.cpu().numpy()
+            out = np.where(missing, pred, out)
         return out
 
 
 class AutoencoderImputer(TorchModelImputer):
-    """DAE/VAE agrupados en `autoencoder`: 2 capas, latente θ²·pₜ."""
+    """DAE (variante 'dae') y VAE ('vae') del catálogo OLA en `autoencoder`.
 
-    def _build_model(self, torch, n_features):
+    Encoder de 2 capas → cuello de botella pₜ = p/θ² → decoder de 2 capas;
+    VAE añade mu/logvar, reparametrización y término KL en la pérdida.
+    """
+    family = 'autoencoder'
+    vae_beta = 1.0
+
+    def _build_model(self, stack, n_features):
+        torch = stack['torch']
+        base = _lightning_base(stack)
         latent = ae_latent_dim(n_features, self.theta)
-        modules = []
-        dim = n_features
-        for _ in range(max(2, self.layers)):
-            modules.extend([torch.nn.Linear(dim, latent), torch.nn.ReLU()])
-            dim = latent
-        modules.append(torch.nn.Linear(dim, n_features))
-        return torch.nn.Sequential(*modules)
+        hidden = max(latent, int(n_features / self.theta))
+
+        if self.variant == 'vae':
+            class _VAE(base):
+                def __init__(self):
+                    super().__init__()
+                    self.encoder = torch.nn.Sequential(
+                        torch.nn.Linear(n_features, hidden), torch.nn.ReLU(),
+                        torch.nn.Linear(hidden, 2 * latent))
+                    self.decoder = torch.nn.Sequential(
+                        torch.nn.Linear(latent, hidden), torch.nn.ReLU(),
+                        torch.nn.Linear(hidden, n_features))
+
+                def forward(self, x):
+                    mu, logvar = self.encoder(x).chunk(2, dim=-1)
+                    z = mu
+                    if self.training:
+                        z = mu + torch.exp(0.5 * logvar) * torch.randn_like(logvar)
+                    return self.decoder(z), mu, logvar
+            return _VAE()
+
+        class _DAE(base):
+            def __init__(self):
+                super().__init__()
+                self.encoder = torch.nn.Sequential(
+                    torch.nn.Linear(n_features, hidden), torch.nn.ReLU(),
+                    torch.nn.Linear(hidden, latent), torch.nn.ReLU())
+                self.decoder = torch.nn.Sequential(
+                    torch.nn.Linear(latent, hidden), torch.nn.ReLU(),
+                    torch.nn.Linear(hidden, n_features))
+
+            def forward(self, x):
+                return self.decoder(self.encoder(x))
+        return _DAE()
+
+    def _forward(self, model, x, observed):
+        out = model(x)
+        if self.variant == 'vae':
+            recon, mu, logvar = out
+            return recon, {'mu': mu, 'logvar': logvar}
+        return out, {}
+
+    def _loss(self, recon, aux, target, mask):
+        loss = super()._loss(recon, aux, target, mask)
+        if self.variant == 'vae':
+            mu, logvar = aux['mu'], aux['logvar']
+            kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum(dim=-1).mean()
+            loss = loss + self.vae_beta * kl
+        return loss
 
 
 class TransformerImputer(TorchModelImputer):
-    """Transformer sobre las pₜ columnas como secuencia de un token."""
+    """Transformer del OLA: un token POR VARIABLE, atención multi-cabeza
+    (nhead > 1) y máscara de atención que excluye claves de variables ausentes."""
+    family = 'transformer'
 
-    def _build_model(self, torch, n_features):
+    def _build_model(self, stack, n_features):
+        torch = stack['torch']
+        base = _lightning_base(stack)
         latent = ae_latent_dim(n_features, self.theta)
+        n_tokens = transformer_token_count(n_features)
+        d_model = transformer_d_model(n_features, self.nhead)
+        nhead = transformer_nhead(d_model, self.nhead)
 
-        class _FeatureTransformer(torch.nn.Module):
+        class _FeatureTransformer(base):
             def __init__(self):
                 super().__init__()
-                self.layer = torch.nn.TransformerEncoderLayer(
-                    d_model=n_features, nhead=1, dim_feedforward=latent,
-                    batch_first=True)
+                self.embed = torch.nn.Linear(1, d_model)
+                layer = torch.nn.TransformerEncoderLayer(
+                    d_model=d_model, nhead=nhead,
+                    dim_feedforward=max(latent, d_model), batch_first=True)
+                self.encoder = torch.nn.TransformerEncoder(
+                    layer, num_layers=max(1, self.layers))
+                self.head = torch.nn.Linear(d_model, 1)
 
-            def forward(self, x):
-                return self.layer(x.unsqueeze(1)).squeeze(1)
-
+            def forward(self, x, attn_mask=None):
+                # (B, p) -> (B, p, d_model): p tokens = p variables
+                tokens = self.embed(x.reshape(-1, n_tokens, 1))
+                encoded = self.encoder(tokens, mask=attn_mask)
+                return self.head(encoded).squeeze(-1)
         return _FeatureTransformer()
+
+    def _forward(self, model, x, observed):
+        torch = self.stack_['torch']
+        nhead = transformer_nhead(transformer_d_model(observed.shape[1], self.nhead),
+                                  self.nhead)
+        attn = torch.from_numpy(transformer_attention_mask(observed, nhead))
+        return model(x, attn_mask=attn.to(self.device_)), {}
 
 
 class TabNetImputer(TorchModelImputer):
-    """Adaptador TabNet: MLP con compuerta mientras pytorch-tabnet no esté
-    instalado; su instalación se verifica en la máquina destino (Task 10)."""
+    """TabNet real vía ``pytorch_tabnet.TabNetNoEmbeddings`` (decisión por pasos,
+    atención sparsemax y n_steps) cuando la dependencia está instalada.
 
-    def _build_model(self, torch, n_features):
+    Si falta pytorch-tabnet pero hay torch, el MLP con compuerta es una
+    DEGRADACIÓN explícita (aviso), NO una implementación de TabNet.
+    """
+    family = 'tabnet'
+    lambda_sparse = 1e-3  # regularización de sparsidad del TabNet real
+
+    def _build_model(self, stack, n_features):
+        torch = stack['torch']
+        base = _lightning_base(stack)
+        if stack['tabnet'] is not None:
+            self.tabnet_active_ = True
+            net = stack['tabnet'](
+                input_dim=n_features, output_dim=n_features,
+                n_d=self.tabnet_n_d, n_a=self.tabnet_n_a,
+                n_steps=self.tabnet_n_steps, gamma=1.3,
+                n_independent=2, n_shared=2,
+                virtual_batch_size=128, momentum=0.02, mask_type='sparsemax')
+
+            class _TabNet(base):
+                def __init__(self):
+                    super().__init__()
+                    self.net = net
+
+                def forward(self, x):
+                    return self.net(x)  # (reconstrucción, pérdida de sparsidad)
+            return _TabNet()
+
+        self.tabnet_active_ = False
+        print('[DEGRADACIÓN] tabnet: pytorch-tabnet no instalado; MLP con '
+              'compuerta, NO es TabNet. Instalar requeriments.txt en destino.')
         latent = ae_latent_dim(n_features, self.theta)
 
-        class _Gated(torch.nn.Module):
+        class _Gated(base):
             def __init__(self):
                 super().__init__()
                 self.features = torch.nn.Linear(n_features, latent)
@@ -676,8 +875,27 @@ class TabNetImputer(TorchModelImputer):
             def forward(self, x):
                 return self.out(torch.relu(self.features(x))
                                 * torch.sigmoid(self.gate(x)))
-
         return _Gated()
+
+    def _forward(self, model, x, observed):
+        if getattr(self, 'tabnet_active_', False):
+            recon, m_loss = model(x)
+            return recon, {'m_loss': m_loss}
+        return model(x), {}
+
+    def _loss(self, recon, aux, target, mask):
+        loss = super()._loss(recon, aux, target, mask)
+        if 'm_loss' in aux:
+            loss = loss + self.lambda_sparse * aux['m_loss']
+        return loss
+
+
+# Las 3 claves deep del catálogo apuntan a sus arquitecturas reales.
+DEEP_IMPUTERS = {
+    'autoencoder': AutoencoderImputer,
+    'transformer': TransformerImputer,
+    'tabnet': TabNetImputer,
+}
 
 
 def _deep_imputer(imputer_cls, cfg, random_state):
@@ -685,10 +903,15 @@ def _deep_imputer(imputer_cls, cfg, random_state):
     return imputer_cls(
         layers=cfg.get('layers', OLA_CONFIG['ae_layers']),
         theta=cfg.get('theta', OLA_CONFIG['ae_theta']),
+        variant=cfg.get('variant', OLA_CONFIG['ae_variant']),
         epochs=cfg.get('epochs', OLA_CONFIG['ae_epochs']),
         lr=cfg.get('lr', OLA_CONFIG['ae_lr']),
         weight_decay=cfg.get('weight_decay', OLA_CONFIG['ae_weight_decay']),
         early_stopping=cfg.get('early_stopping', OLA_CONFIG['ae_early_stopping']),
+        nhead=cfg.get('nhead', OLA_CONFIG['transformer_nhead']),
+        tabnet_n_d=cfg.get('tabnet_n_d', OLA_CONFIG['tabnet_n_d']),
+        tabnet_n_a=cfg.get('tabnet_n_a', OLA_CONFIG['tabnet_n_a']),
+        tabnet_n_steps=cfg.get('tabnet_n_steps', OLA_CONFIG['tabnet_n_steps']),
         seed=cfg.get('seed', random_state),
         device=cfg.get('device', OLA_CONFIG['device']),
     )
@@ -965,12 +1188,8 @@ class ImputationExperiment:
                 lr=cfg.get('lr', 1e-3),
                 seed=cfg.get('seed', rs)
             )
-        elif method_name_lower == 'autoencoder':
-            return _deep_imputer(AutoencoderImputer, cfg, rs)
-        elif method_name_lower == 'transformer':
-            return _deep_imputer(TransformerImputer, cfg, rs)
-        elif method_name_lower == 'tabnet':
-            return _deep_imputer(TabNetImputer, cfg, rs)
+        elif method_name_lower in DEEP_IMPUTERS:
+            return _deep_imputer(DEEP_IMPUTERS[method_name_lower], cfg, rs)
         else:
             # Fallback: devolver el configurado por defecto (métodos heredados).
             if method_name in self.imputation_methods:

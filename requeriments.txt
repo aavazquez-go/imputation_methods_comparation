@@ -53,6 +53,9 @@ plotly==7.1.0
 # GPU/CUDA 12.5 se verifican en la maquina destino antes de lanzar la matriz
 # (Task 10 / GUIA_EJECUCION_REVISION02.md). No instalar paquetes pesados ni
 # ejecutar experimentos en esta maquina.
+# pytorch-lightning aporta LightningModule y pytorch-tabnet el TabNet real;
+# ambos se importan (con guardas de ImportError) en clases.import_torch_stack.
+# Sin ellos, o sin torch, los 3 metodos deep se DEGRADAN con aviso explicito.
 # autoencoder/transformer/tabnet -> torch, pytorch-lightning, pytorch-tabnet
 torch
 pytorch-lightning
