@@ -31,6 +31,26 @@ def paired_results(levels, n=8, seed=0):
     }
 
 
+def holm_paired_results():
+    """4 métodos × 10 repeticiones pareadas: dos clusters, ruido y empates de p.
+
+    Wilcoxon exacto de n=10 (sin ceros ni empates en |diferencias|) da p crudos
+    DESIGUALES con empates: 0.001953125, 0.00390625 y 0.845703125. Es decir,
+    Holm no degenera en Bonferroni: hay meseta step-down y recorte a 1.0.
+    """
+    j = np.arange(1, 11)
+    noise = 0.002 * np.array([1, -1, 1, -1, 1, -1, 1, -1, 1, -1]) * j
+    a = 0.1 + 0.001 * j
+    c = a + 1.0
+    c[9] = a[9] - 0.001  # una diferencia negativa de rango pequeño
+    levels = {'a': a, 'b': a + noise, 'c': c, 'd': c + noise}
+    return {
+        method: [dict.fromkeys(RESULT_METRICS, np.nan) | {'mse': float(v)}
+                 for v in values]
+        for method, values in levels.items()
+    }
+
+
 class StatisticalTests(unittest.TestCase):
     def test_friedman_requires_multiple_methods(self):
         """Friedman/Nemenyi exige >= 3 métodos y repeticiones pareadas."""
@@ -64,24 +84,68 @@ class StatisticalTests(unittest.TestCase):
         self.assertEqual(degraded['n_repeats'], 5)
 
     def test_holm_correction_monotone(self):
-        """Holm no disminuye ningún p y preserva el orden de los p crudos."""
-        by_repeat = paired_results({'a': 0.1, 'b': 0.2, 'c': 0.35, 'd': 0.8})
+        """Holm step-down real: p desiguales, meseta, recorte a 1.0 y valores exactos."""
+        # (1) Unidad de la corrección con p crudos controlados y DESIGUALES.
+        #     Potencias de 2 para comparar exacto, sin depender de la versión de
+        #     scipy: se parchea sólo el proveedor de p (wilcoxon_pvalues), nunca
+        #     la corrección bajo prueba. m=6 => multiplicadores 6,5,4,3,2,1.
+        raw_p = {
+            ('a', 'b'): 0.0078125, ('a', 'c'): 0.015625,
+            ('a', 'd'): 0.03125, ('b', 'c'): 0.25,
+            ('b', 'd'): 0.625, ('c', 'd'): 0.75,
+        }
+        with patch('analysis.wilcoxon_pvalues', return_value=raw_p):
+            adjusted_p = analysis.holm_wilcoxon_family({})
+            self.assertEqual(adjusted_p, {
+                ('a', 'b'): 0.046875, ('a', 'c'): 0.078125,
+                ('a', 'd'): 0.125, ('b', 'c'): 0.75,
+                ('b', 'd'): 1.0, ('c', 'd'): 1.0,
+            })
+            # Recorte: 2·0.625 = 1.25 > 1 ⇒ 1.0 (sin min() daría 1.25).
+            self.assertGreater(2 * raw_p[('b', 'd')], 1.0)
+            self.assertEqual(adjusted_p[('b', 'd')], 1.0)
+            # Step-down: 1·0.75 = 0.75 < máximo acumulado; sin el max() en
+            # analysis.py ese par quedaría en 0.75 en vez de 1.0.
+            self.assertEqual(adjusted_p[('c', 'd')], 1.0)
+            self.assertGreater(adjusted_p[('c', 'd')], raw_p[('c', 'd')])
+            self.assertEqual(analysis.holm_wilcoxon({}, 'd', 'c'), 1.0)
+
+        # (2) Comportamiento real: Wilcoxon sobre 'by_repeat' => p desiguales
+        #     con empates (no el caso degenerado de p idénticos = Bonferroni).
+        by_repeat = holm_paired_results()
         raw = analysis.wilcoxon_pvalues(by_repeat)
         adjusted = analysis.holm_wilcoxon_family(by_repeat)
         self.assertEqual(set(raw), set(adjusted))
         self.assertEqual(len(raw), 6)  # 4 métodos => 6 pares
+        self.assertEqual(raw, {
+            ('a', 'b'): 0.845703125, ('a', 'c'): 0.00390625,
+            ('a', 'd'): 0.00390625, ('b', 'c'): 0.001953125,
+            ('b', 'd'): 0.00390625, ('c', 'd'): 0.845703125,
+        })
+        self.assertEqual(len(set(raw.values())), 3, 'p crudos desiguales y con empates')
+        self.assertEqual(adjusted, {
+            ('a', 'b'): 1.0, ('a', 'c'): 0.01953125,
+            ('a', 'd'): 0.01953125, ('b', 'c'): 0.01171875,
+            ('b', 'd'): 0.01953125, ('c', 'd'): 1.0,
+        })
         for key, p in adjusted.items():
-            self.assertGreaterEqual(p, raw[key] - 1e-12)
+            self.assertGreaterEqual(p, raw[key])
             self.assertLessEqual(p, 1.0)
             self.assertTrue(np.isfinite(p))
         ordered = sorted(raw, key=raw.get)
         self.assertEqual([adjusted[k] for k in ordered],
                          sorted(adjusted[k] for k in ordered))
+        # Meseta step-down: sin el máximo acumulado ('a','d') valdría
+        # 4·0.00390625 = 0.015625; el max() lo sube a 0.01953125.
+        self.assertGreater(adjusted[('a', 'd')], 4 * raw[('a', 'd')])
+        # Recorte: 2·0.845703125 = 1.69140625 > 1 ⇒ 1.0.
+        self.assertGreater(2 * raw[('a', 'b')], 1.0)
+        self.assertEqual(adjusted[('a', 'b')], 1.0)
         # La interfaz del plan es por par, y es simétrica.
-        self.assertEqual(analysis.holm_wilcoxon(by_repeat, 'a', 'b'),
-                         adjusted[('a', 'b')])
-        self.assertEqual(analysis.holm_wilcoxon(by_repeat, 'b', 'a'),
-                         adjusted[('a', 'b')])
+        self.assertEqual(analysis.holm_wilcoxon(by_repeat, 'a', 'd'),
+                         adjusted[('a', 'd')])
+        self.assertEqual(analysis.holm_wilcoxon(by_repeat, 'd', 'a'),
+                         adjusted[('a', 'd')])
         self.assertTrue(np.isnan(analysis.holm_wilcoxon(by_repeat, 'a', 'zzz')))
 
 
