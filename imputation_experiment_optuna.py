@@ -295,10 +295,13 @@ def main(args=None):
         return experiment, results_repeated, results_df_rep
         
     except Exception as e:
+        # Un escenario fallido NO puede degradar a (None, None, None) con exit 0:
+        # el bucle de la guía (§4) usa `|| break` y el exportador exige 13
+        # escenarios, pero la propagación es la primera barrera.
         print(f"Error en la ejecución: {str(e)}")
         import traceback
         traceback.print_exc()
-        return None, None, None
+        raise SystemExit(1) from e
 
 
 if __name__ == "__main__":

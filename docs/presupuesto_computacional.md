@@ -56,4 +56,4 @@ Ruling del controlador: **se reducen a 10 las repeticiones de los escenarios que
 - `--dry-run` lista los 13 escenarios y sale 0 sin tocar dataset, GPU, lock ni `results_v2/`.
 - `--smoke` completa 1 repetición sintética sin artefactos.
 - `--resume` con `Checkpoint` por escenario (`results_v2/<id>/checkpoint_repetitions.jsonl`) hace que una interrupción **no repita** repeticiones ya medidas: el coste perdido es como máximo la repetición en curso.
-- `export_results.py` sólo lee los checkpoints y es idempotente; el CSV y las figuras se producen en la máquina destino.
+- `export_results.py` sólo lee los checkpoints y es idempotente; exige registros y los 13 escenarios (sin CSV parcial silencioso; `--allow-partial` es para fixtures). El CSV y las figuras se producen en la máquina destino.

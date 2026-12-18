@@ -42,8 +42,11 @@ from scipy import stats
 
 from experiment_config import RESULT_METRICS
 
-# Métrica primaria del paper para los contrastes; el esquema completo sigue
-# siendo RESULT_METRICS (fuente única de experiment_config.py).
+# Métrica de CONTRASTE DIAGNÓSTICO (ruling de la ola final), no primaria del
+# paper: las primarias son MAE sobre continuas y tasa de error sobre dummies.
+# Se mantiene `mse` por no alterar interfaces aprobadas; la alineación con las
+# primarias queda PENDIENTE de la pasada posterior a la corrida remota y se
+# documenta en la cabecera del reporte (clases.py) y en la checklist del paper.
 DEFAULT_METRIC = 'mse'
 ALPHA = 0.05
 

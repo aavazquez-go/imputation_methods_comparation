@@ -170,15 +170,28 @@ cd /ruta/a/imputation_methods_comparation
 `--resume` lee `Checkpoint` del escenario y salta las repeticiones ya
 checkpointed; relanzar **el mismo comando con el mismo `--n-repeats`** tras un
 corte es idempotente (el piloto de 5 reps ya se movió fuera de `results_v2/`
-en la sección 3). Para recorrer la matriz completa, un bucle en la misma sesión:
+en la sección 3). Para recorrer la matriz completa, un bucle en la misma sesión. **Cada
+escenario se copia DENTRO del bucle** (las salidas `results_*.csv` y `plots/`
+son rutas COMPARTIDAS que el siguiente escenario sobreescribe) y **cualquier
+fallo detiene el bucle**: `set -o pipefail` para que el `tee` no oculte el
+exit del runner (que ahora propaga `SystemExit(1)`) y `|| break` en cada paso:
 
 ```bash
+set -o pipefail
 for id in MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 \
           MNAR_20 MNAR_30 MNAR_40 MNAR_50 SME_20; do
-  echo "=== $id $(date -Is) ===" | tee -a experiment.log
-  .venv/bin/python imputation_experiment_optuna.py --scenario "$id" --n-repeats 30 --resume 2>&1 | tee -a experiment.log
+  echo "=== $id $(date -Is) ===" | tee -a experiment.log || break
+  .venv/bin/python imputation_experiment_optuna.py --scenario "$id" --n-repeats 30 --resume 2>&1 | tee -a experiment.log || break
+  mkdir -p "results_v2/$id/plots" || break
+  cp imputation_experiment_optuna/results_repeated_holdout.csv "results_v2/$id/" || break
+  cp imputation_experiment_optuna/results_by_repeat.csv "results_v2/$id/" || break
+  cp imputation_experiment_optuna/plots/*.png "results_v2/$id/plots/" || break
 done
 ```
+
+Si el bucle se detiene, el log indica el último `=== <id> ===`; relanza ESE
+escenario con el mismo comando (`--resume`) antes de continuar con los demás.
+Alternativa equivalente: `set -e` en la sesión en lugar de los `|| break`.
 
 Alternativa sin `tmux`:
 
@@ -194,12 +207,17 @@ principio (cada directorio de escenario se crea con su propio `n_repeats` y no
 se cambia después):
 
 ```bash
+set -o pipefail
 for id in MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 \
           MNAR_20 MNAR_30 MNAR_40 MNAR_50 SME_20; do
   reps=10
-  [ "$id" = SME_20 ] && reps=30
-  echo "=== $id reps=$reps $(date -Is) ===" | tee -a experiment.log
-  .venv/bin/python imputation_experiment_optuna.py --scenario "$id" --n-repeats "$reps" --resume 2>&1 | tee -a experiment.log
+  if [ "$id" = SME_20 ]; then reps=30; fi
+  echo "=== $id reps=$reps $(date -Is) ===" | tee -a experiment.log || break
+  .venv/bin/python imputation_experiment_optuna.py --scenario "$id" --n-repeats "$reps" --resume 2>&1 | tee -a experiment.log || break
+  mkdir -p "results_v2/$id/plots" || break
+  cp imputation_experiment_optuna/results_repeated_holdout.csv "results_v2/$id/" || break
+  cp imputation_experiment_optuna/results_by_repeat.csv "results_v2/$id/" || break
+  cp imputation_experiment_optuna/plots/*.png "results_v2/$id/plots/" || break
 done
 ```
 
@@ -233,19 +251,24 @@ Por escenario `<id>`:
   `imputation_experiment_optuna/results_repeated_holdout.csv` (agregados:
   mediana [Q1,Q3] y media±std por métrica) y
   `imputation_experiment_optuna/results_by_repeat.csv` (detalle por repetición).
-  **Cópialos a `results_v2/<id>/` antes de lanzar el siguiente escenario** para
-  no perderlos:
+  **El bucle de §4 ya los copia a `results_v2/<id>/` justo después de cada
+  escenario** (`cp ... "results_v2/$id/" || break`), antes de lanzar el
+  siguiente, para que no se pierdan. Si lanzas escenarios SUELTOS con el comando
+  de §4, haz la copia a mano inmediatamente:
 
   ```bash
-  cp imputation_experiment_optuna/results_repeated_holdout.csv results_v2/MCAR_20/
-  cp imputation_experiment_optuna/results_by_repeat.csv results_v2/MCAR_20/
+  id=MCAR_20
+  mkdir -p "results_v2/$id/plots"
+  cp imputation_experiment_optuna/results_repeated_holdout.csv "results_v2/$id/"
+  cp imputation_experiment_optuna/results_by_repeat.csv "results_v2/$id/"
   ```
 
 - Figuras en `imputation_experiment_optuna/plots/`: `boxplot_test_metrics.png`,
   `convergence_repetitions_mse.png`, `letter_value_runtime.png` (Letter-Value
   plot de `runtime_s`, como la Fig. 2 del OLA) y los diagnósticos de Optuna
-  (vacíos con `OLA_CONFIG` fijo). Cópialas igualmente a
-  `results_v2/<id>/plots/`. La exportación a `.pdf` depende de `kaleido`.
+  (vacíos con `OLA_CONFIG` fijo). El bucle de §4 las copia igualmente a
+  `results_v2/<id>/plots/` (`cp .../plots/*.png ... || break`). La exportación
+  a `.pdf` depende de `kaleido`.
 - `experiment.log` en la raíz: traza de la corrida, avisos `[DEGRADACIÓN]` y
   resumen `[EFICIENCIA]`.
 - `.experiment.lock` (transitorio, se borra al salir limpiamente).
@@ -254,6 +277,14 @@ Por escenario `<id>`:
 mecanismo no amputa dummies): nunca se convierte en 0, ni en los agregados,
 ni en el CSV. `energy_kwh` = NaN cuando `codecarbon` no tiene NVML;
 `runtime_s` se mide siempre.
+
+**Métrica de los contrastes (PENDIENTE de alineación)**: el reporte imprime
+`TESTS ESTADÍSTICOS (... DIAGNÓSTICA mse)` y `analysis.DEFAULT_METRIC='mse'`
+fija el contraste de Friedman/Nemenyi y Wilcoxon+Holm sobre `mse`, que es una
+métrica de **contraste diagnóstico**. Las primarias del artículo son MAE sobre
+continuas y tasa de error sobre dummies; la alineación del default se difiere
+a la pasada posterior a la corrida (ver checklist del paper,
+`docs/pendiente_resultados.md` §4) y **NO se cambia ahora**.
 
 ---
 
@@ -308,6 +339,12 @@ apuntando al repo del paper:
   --output /ruta/al/repo-del-paper/docs/imputation_results_v2.csv
 ```
 
+`export_results.py` exige **registros y los 13 escenarios** antes de escribir
+(si `main()` falló en un escenario o el bucle de §4 se detuvo, termina con
+`FALLO: faltan N de 13 escenarios ...` y exit 1, SIN dejar un CSV parcial de
+esquema correcto). Si eso ocurre, relanza el escenario que falta con §4 y
+repite la exportación; `--allow-partial` es **sólo** para fixtures sintéticos.
+
 Comprobación del esquema y de los NaN esperados (el CSV real SÍ tiene NaN por
 diseño: `error_rate` en `SME_20` = 30 reps × 15 métodos = 450 celdas, y
 `energy_kwh` si no hubo NVML; por eso se ignoran esas dos columnas en la
@@ -321,7 +358,7 @@ Verificación con **fixture sintético** (sin experimentos, sin escribir el CSV
 real en el repo del paper), mismo comando que en el plan:
 
 ```bash
-.venv/bin/python export_results.py --input /tmp/opencode/fixture_v2 --output /tmp/opencode/imputation_results_v2.csv
+.venv/bin/python export_results.py --input /tmp/opencode/fixture_v2 --output /tmp/opencode/imputation_results_v2.csv --allow-partial
 .venv/bin/python -c "import pandas as pd; d=pd.read_csv('/tmp/opencode/imputation_results_v2.csv'); print(d.shape, d.isna().sum().sum(), sorted(d.mechanism.unique()))"
 # esperado: 0 NaN y ['MAR', 'MCAR', 'MNAR'] (el fixture no incluye SME_20)
 ```
@@ -342,17 +379,21 @@ cp results_v2/MCAR_20/plots/boxplot_test_metrics.png \
    "$PAPER/images/boxplot_test_metrics_MCAR_20.png"
 cp results_v2/MCAR_20/plots/letter_value_runtime.png \
    "$PAPER/images/letter_value_runtime.png"
-# Figura metodológica REAL (no versionada): copiarla desde el checkout `main`
-cp /ruta/al/checkout-main/images/metodologia.pdf "$PAPER/images/metodologia.pdf"
+# Figura metodológica REAL: ya versionada en la rama revision-02-resolucion
+# desde Task 2 (24 662 B, git add -f), NO copiarla de ningún checkout `main`.
+# Sólo si el checkout careciera de ella, recuperarla de la propia rama:
+git -C "$PAPER" ls-files --error-unmatch images/metodologia.pdf
+# git -C "$PAPER" show HEAD:images/metodologia.pdf > "$PAPER/images/metodologia.pdf"
 ```
 
 `docs/imputation_results_v2.csv` ya se generó directamente en `$PAPER/docs/`
 con `export_results.py`; no lo escribas a mano ni lo comitee desde `EXP`.
-`images/metodologia.pdf` es la figura real (24 662 B) del checkout `main`,
-**no versionada** porque `*.pdf` está en el `.gitignore` del paper: sin ella
-`latexmk` falla. Las figuras `.pdf` nuevas tampoco se versionan: usa
-`git add -f` sólo si el paper debe incluirlas, y no sustituyas la figura real
-por un placeholder.
+`images/metodologia.pdf` es la figura real (24 662 B) **versionada en esta
+rama** (`new file mode 100644` en el diff del paper, añadida con `git add -f`
+porque `*.pdf` está en el `.gitignore`); `latexmk` la encuentra al clonar la
+rama y no hace falta ningún checkout `main` (que puede no existir en destino).
+Las figuras `.pdf` nuevas tampoco se versionan: usa `git add -f` sólo si el
+paper debe incluirlas, y no sustituyas la figura real por un placeholder.
 
 ---
 
@@ -365,9 +406,10 @@ por un placeholder.
 | `Ya hay un experimento ejecutándose (...)` o `.experiment.lock` obsoleto | `cat .experiment.lock` y `ps -p <pid>`: si el PID/host ya no existen, `rm .experiment.lock` (o deja que `acquire_experiment_lock` limpie el lock obsoleto por host/pid). No copies el lock de otra máquina ni lances dos corridas a la vez. |
 | `Could not find cuda drivers`, `CUDA_ERROR_NO_DEVICE`, `test_gpu.py` no imprime `GPU:0` | Falta GPU/driver de la rama 550 o el stack CUDA 12.5 no coincide. Comprueba `nvidia-smi`, reinstala con `pip install -r requeriments.txt` (fija `nvidia-*-cu12==12.5.*` y `tensorflow[and-cuda]==2.21.0`) y verifica `LD_LIBRARY_PATH` de los paquetes `nvidia-*-cu12` del `.venv`. Sin GPU los métodos deep degradan y los resultados no son comparables. |
 | `[DEGRADACIÓN] codecarbon sin NVML/GPU o incompatible` | `codecarbon`/NVML no arranca: `runtime_s` se mide siempre con `perf_counter`, `energy_kwh` queda NaN/celda vacía (jamás 0) en `efficiency` y en el CSV. El aviso se emite **una sola vez por proceso**. Comprueba `nvidia-smi` y `.venv/bin/python -c "import codecarbon"`. No aborta la corrida. |
-| Figuras `.pdf` no versionadas / `latexmk` falla por `images/metodologia.pdf` | `*.pdf` está en el `.gitignore` del paper: la figura real no viaja con git. Cópiala desde el checkout `main` (no un placeholder) y usa `git add -f` si debe versionarse. Para exportar figuras plotly/Optuna a `.pdf` hace falta `kaleido==1.5.0`. |
+| Figuras `.pdf` no versionadas / `latexmk` falla por `images/metodologia.pdf` | `*.pdf` está en el `.gitignore` del paper, PERO la figura real (24 662 B) **sí está versionada en la rama `revision-02-resolucion`** desde Task 2 (`git add -f`); un clon de esa rama la trae. Comprueba `git -C "$PAPER" ls-files --error-unmatch images/metodologia.pdf` y recupérala de la propia rama con `git -C "$PAPER" show HEAD:images/metodologia.pdf > "$PAPER/images/metodologia.pdf"`. **No** la copies de un checkout `main` (puede no existir en destino) ni la sustituyas por un placeholder. Para exportar figuras plotly/Optuna a `.pdf` hace falta `kaleido==1.5.0`. |
 | `Option 'bitcode-mdindex-threshold' registered more than once!` + `LLVM ERROR: inconsistency in registered CommandLine options` + `Abortado` (SIGABRT, p. ej. en `test_deep_catalog_keys_point_to_real_classes` o al evaluar los 3 métodos deep) | **Conflicto de orden de importación, ya resuelto**: `triton._C` (transitivo de `torch`/`pytorch-lightning`) registra opciones `llvm::cl` que TF 2.21/XLA-MLIR ya había registrado, y se produce un doble registro si Triton se carga **DESPUÉS** de TensorFlow (Python 3.13.5, `tensorflow 2.21.0`, `triton 3.9.0`). `clases.py` precarga `import_torch_stack()` **antes** de `import tensorflow as tf`, así que `import clases` (lo primero que hace `imputation_experiment_optuna.py` y la suite) deja el stack deep cargado en orden seguro; sin torch se degrada a `{'torch': None, ...}` y no cambia nada. No desinstalar ni fijar Triton: es dependencia transitiva de torch. `TF_ENABLE_ONEDNN_OPTS=0` **sólo silencia los avisos de oneDNN** (diferencias de redondeo), **no evita el aborto**. Si reaparece: comprobar que nadie importa TF antes de `clases` y ejecutar `.venv/bin/python -m unittest discover -s tests -v` (guardia en `tests/test_triton_import_order.py`). |
 | `sha256sum` distinto o `[AVISO] No se encontró datasets/df_encoded.csv` | Dataset equivocado o mal copiado: vuelve a copiar `df_encoded.csv` a `datasets/` y compara el hash de la sección 1. El checkpoint valida metadatos, NO hashes del dataset. |
 | `FALLO: no se encontró .../df_encoded.csv` o `FALLO al actualizar el informe` de `diagnose_partition3.py` | El diagnóstico (sección 6) necesita el dataset real y la PLANTILLA `docs/analisis_particion_atipica.md` con sus dos marcadores en `$PAPER`. Comprueba `--paper`/`--report`, que el fichero esté en el repo del paper (¡`docs/` está ignorado: `git add -f`!) y que no se hayan borrado `<!-- INICIO DIAGNOSTICO -->` / `<!-- FIN DIAGNOSTICO -->`. Con `--smoke` no hace falta nada de eso. |
 | Piloto > 8 h/rep | Mueve el piloto fuera de `results_v2/` (sección 3), aplica el recorte del ruling con el bucle de la sección 4 (`--n-repeats 10` salvo `SME_20` con 30) y documéntalo en `experiment.log` y en el informe de cierre. **No creas que costará ≈14 h**: con `h > 8` h/rep observadas, 150 reps son >1200 h ≈50 días; véase la aritmética con `S` observado en `docs/presupuesto_computacional.md` (§5). El recorte reduce el coste un 62 % pero no hace viable la corrida por sí solo: acuerda un recorte adicional o una máquina más rápida con la revisora. No reduzcas métodos, muestra ni mecanismos por tu cuenta. |
-| `results_repeated_holdout.csv` / `results_by_repeat.csv` sobreescritos | Esas dos rutas son compartidas por todos los escenarios: cópialas a `results_v2/<id>/` justo después de cada escenario (sección 5). El checkpoint SÍ es por escenario, así que `--resume` no mezcla resultados. |
+| `results_repeated_holdout.csv` / `results_by_repeat.csv` sobreescritos | Esas dos rutas son compartidas por todos los escenarios: el bucle de §4 las copia a `results_v2/<id>/` dentro del propio bucle (`|| break`), y las figuras a `results_v2/<id>/plots/`. En ejecuciones sueltas, usa el bloque de copia manual de §5 justo después de cada escenario. El checkpoint SÍ es por escenario, así que `--resume` no mezcla resultados. |
+| Un escenario falla en silencio o `FALLO: faltan N de 13 escenarios ...` en `export_results.py` | `imputation_experiment_optuna.main()` propaga `SystemExit(1)` (`[AVISO]` de degradación NO es un fallo); el bucle de §4 usa `set -o pipefail` + `|| break` para detenerse y conservar las salidas ya copiadas. Mira el último `=== <id> ===` de `experiment.log`, relanza ESE escenario con §4 (`--resume`) y repite la exportación. `export_results.py` no escribe CSV parcial; `--allow-partial` es exclusivo de fixtures. |

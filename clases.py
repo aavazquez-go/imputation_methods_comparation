@@ -297,22 +297,33 @@ def import_torch_stack():
     pytorch-lightning y TabNetNoEmbeddings de pytorch-tabnet. Aquí no están
     instalados → None, y los 3 métodos deep se degradan con aviso explícito;
     en la máquina destino (requeriments.txt instalado) sí cambian lo que corre.
+
+    La precarga a nivel de módulo (abajo, antes de TensorFlow) debe sobrevivir
+    a un stack PARCIALMENTE instalado en destino: además de ``ImportError`` se
+    capturan ``OSError`` (``.so``/Triton/CUDA que no cargan), ``RuntimeError``
+    (CUDA/Triton mal inicializado) y cualquier otra excepción del import. La
+    degradación explícita se conserva: se devuelve el dict de ``None`` y
+    ``TorchModelImputer.fit`` emite su ``[DEGRADACIÓN]`` al no encontrar torch.
     """
     try:
         import torch
-    except ImportError:
+    except Exception as exc:
+        print(f'[DEGRADACIÓN] stack torch no disponible '
+              f'({type(exc).__name__}: {exc}); los métodos deep no se ejecutan')
         return {'torch': None, 'pl': None, 'tabnet': None}
     stack = {'torch': torch, 'pl': None, 'tabnet': None}
     try:
         import pytorch_lightning as pl
         stack['pl'] = pl
-    except ImportError:
-        pass
+    except Exception as exc:
+        print(f'[DEGRADACIÓN] pytorch_lightning no disponible '
+              f'({type(exc).__name__}: {exc}); se usa torch.nn.Module')
     try:
         from pytorch_tabnet.tab_network import TabNetNoEmbeddings
         stack['tabnet'] = TabNetNoEmbeddings
-    except ImportError:
-        pass
+    except Exception as exc:
+        print(f'[DEGRADACIÓN] pytorch_tabnet no disponible '
+              f'({type(exc).__name__}: {exc}); TabNet queda sin arquitectura')
     return stack
 
 
@@ -2021,7 +2032,10 @@ class ImputationExperiment:
         except Exception as e:
             print(f"\nTests estadísticos omitidos ({e})")
             return df
-        print("\nTESTS ESTADÍSTICOS (muestras pareadas por repetición, mse)")
+        print("\nTESTS ESTADÍSTICOS (muestras pareadas por repetición; métrica de "
+              "contraste DIAGNÓSTICA mse)")
+        print("  Primarias del artículo: MAE sobre continuas y tasa de error sobre "
+              "categóricas; alineación del default PENDIENTE (pasada post-corrida)")
         if not tests['available']:
             print(f"  Friedman/Nemenyi no aplicables: {tests['reason']}")
             return df

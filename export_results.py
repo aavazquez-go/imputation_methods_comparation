@@ -33,6 +33,9 @@ Reglas de datos (handoffs de la revisión):
 * Sólo se exportan los directorios cuyo id está en ``SCENARIOS_BY_ID``; los
   ajenos (``<id>.old`` de un piloto/archivado) se omiten con ``[AVISO]`` para
   no abortar la exportación por un ``Escenario desconocido``.
+* NUNCA se escribe un CSV parcial en silencio: ``export`` falla con 0 registros
+  y, salvo ``--allow-partial`` (fixtures sintéticos), si faltan escenarios de
+  los 13 de ``SCENARIOS_BY_ID``. ``main`` devuelve exit 1 en ambos casos.
 
 Sólo LEE los checkpoints y ESCRIBE el CSV indicado en ``--output``.
 """
@@ -174,11 +177,35 @@ def build_rows(input_root):
     return rows
 
 
-def export(input_root, output_path):
-    """Escribe el CSV con el esquema fijo; devuelve el DataFrame."""
+def escenarios_faltantes(df):
+    """Escenarios ``(mechanism, rate)`` de los 13 que no aparecen en ``df``."""
+    esperados = {(s["mechanism"], s["missing_rate"])
+                 for s in SCENARIOS_BY_ID.values()}
+    if df.empty:
+        return esperados
+    obtenidos = set(zip(df["mechanism"], df["rate"].astype(float)))
+    return esperados - obtenidos
+
+
+def export(input_root, output_path, require_all=False):
+    """Escribe el CSV con el esquema fijo; devuelve el DataFrame.
+
+    Con ``require_all`` (lo activa ``main`` salvo ``--allow-partial``) se exigen
+    registros y los 13 escenarios ANTES de escribir: un escenario perdido por un
+    fallo silencioso de ``main()`` no puede producir un CSV de esquema correcto
+    con exit 0.
+    """
     df = pd.DataFrame(build_rows(input_root), columns=OUTPUT_COLUMNS)
     df = df.sort_values(["mechanism", "rate", "method", "repetition"],
                         kind="stable").reset_index(drop=True)
+    if df.empty:
+        raise ValueError(f"0 registros en {input_root}: no se escribe {output_path} "
+                         "(revisa los checkpoints de results_v2/)")
+    faltantes = escenarios_faltantes(df)
+    if faltantes and require_all:
+        raise ValueError(f"faltan {len(faltantes)} de 13 escenarios en {input_root}: "
+                         f"{sorted(faltantes)}; no se escribe {output_path} "
+                         "(usa --allow-partial sólo con fixtures sintéticos)")
     parent = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(parent, exist_ok=True)
     # na_rep='' => NaN/null por diseño (SME_20, codecarbon sin NVML) queda como
@@ -197,6 +224,9 @@ def parse_args(argv=None):
     parser.add_argument("--output", default="docs/imputation_results_v2.csv",
                         help="CSV de salida; en la máquina destino, la ruta al "
                              "repo del paper (por defecto %(default)s)")
+    parser.add_argument("--allow-partial", action="store_true",
+                        help="permite menos de 13 escenarios (sólo fixtures "
+                             "sintéticos; nunca en la corrida real)")
     return parser.parse_args(argv)
 
 
@@ -205,7 +235,11 @@ def main(argv=None):
     if not os.path.isdir(args.input):
         print(f"FALLO: no existe el directorio de entrada {args.input}", file=sys.stderr)
         return 1
-    export(args.input, args.output)
+    try:
+        export(args.input, args.output, require_all=not args.allow_partial)
+    except (ValueError, OSError) as exc:
+        print(f"FALLO: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
