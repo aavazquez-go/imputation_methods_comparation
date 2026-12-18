@@ -1020,6 +1020,21 @@ class TabNetImputer(TorchModelImputer):
                     self.net = net
 
                 def forward(self, x):
+                    # pytorch-tabnet 4.1.0 guarda ``group_attention_matrix``
+                    # como tensor PLANO (no register_buffer): model.to(device)
+                    # NO lo mueve y matmul(M, matriz) falla con «cuda:0 and
+                    # cpu». Sincronizarla con el device de x ANTES del forward.
+                    # Guardas de .device/.to: sin torch a nivel de módulo y sin
+                    # romper stacks simulados/MagicMock sin ese atributo.
+                    encoder = getattr(self.net, 'encoder', None)
+                    matrix = getattr(encoder, 'group_attention_matrix', None)
+                    device = getattr(x, 'device', None)
+                    matrix_device = getattr(matrix, 'device', None)
+                    if (device is not None
+                            and isinstance(getattr(matrix_device, 'type', None), str)
+                            and matrix_device != device
+                            and callable(getattr(matrix, 'to', None))):
+                        encoder.group_attention_matrix = matrix.to(device)
                     return self.net(x)  # (reconstrucción, pérdida de sparsidad)
             return _TabNet()
 
