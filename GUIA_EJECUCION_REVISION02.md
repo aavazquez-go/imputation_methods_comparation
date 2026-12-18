@@ -22,8 +22,10 @@ runtime_s, energy_kwh, seed`, más las figuras. El esquema del checkpoint es
 
 ## 1. Prerrequisitos de la máquina destino
 
-1. **Python 3.13** (probado con 3.13.18) y herramientas: `git`, `tmux` (o
-   `nohup`), `tee`, `sha256sum`, `nvidia-smi`.
+1. **Python 3.13** (probado con 3.13.18) y herramientas: `git`, `tee`,
+   `sha256sum`, `nvidia-smi`. `tmux` es **opcional**: si no está instalado
+   (ni `screen`), usa `nohup`/`setsid` (coreutils) para lanzar en segundo
+   plano y desconectar SSH con seguridad (sección 9).
 2. **Clonar la rama correcta** (no `main`, no `new-implementation-with-optuna`):
 
    ```bash
@@ -125,6 +127,9 @@ Desde la raíz del clon, con el entorno listo:
    # también se puede usar el rango de `finished_at` de las 5 líneas del checkpoint
    ```
 
+   Para lanzar el piloto de forma desatendida y poder desconectar la sesión
+   SSH con seguridad, usa `nohup`/`setsid` de la sección 9.
+
    **Paso esperado, no un incidente**: el piloto escribe
    `results_v2/MCAR_20/checkpoint_repetitions.jsonl` con `n_repeats=5` en el
    `meta`. Antes de lanzar la matriz, **saca ese directorio de `results_v2/`**
@@ -169,7 +174,8 @@ relanzar con el MISMO `--n-repeats` tras un corte (sección 4).
 ## 4. Comando exacto por escenario (tmux / nohup, con --resume)
 
 **Desde la raíz del clon**, en sesión persistente (las salidas son rutas
-relativas al directorio de ejecución):
+relativas al directorio de ejecución). Si no hay `tmux`, lanza desatendido
+con `nohup`/`setsid` y desconecta SSH con seguridad según la sección 9:
 
 ```bash
 tmux new -s exp
@@ -424,4 +430,105 @@ paper debe incluirlas, y no sustituyas la figura real por un placeholder.
 | `FALLO: no se encontró .../df_encoded.csv` o `FALLO al actualizar el informe` de `diagnose_partition3.py` | El diagnóstico (sección 6) necesita el dataset real y la PLANTILLA `docs/analisis_particion_atipica.md` con sus dos marcadores en `$PAPER`. Comprueba `--paper`/`--report`, que el fichero esté en el repo del paper (¡`docs/` está ignorado: `git add -f`!) y que no se hayan borrado `<!-- INICIO DIAGNOSTICO -->` / `<!-- FIN DIAGNOSTICO -->`. Con `--smoke` no hace falta nada de eso. |
 | Piloto > 8 h/rep | Mueve el piloto fuera de `results_v2/` (sección 3), aplica el recorte del ruling con el bucle de la sección 4 (`--n-repeats 10` salvo `SME_20` con 30) y documéntalo en `experiment.log` y en el informe de cierre. **No creas que costará ≈14 h**: con `h > 8` h/rep observadas, 150 reps son >1200 h ≈50 días; véase la aritmética con `S` observado en `docs/presupuesto_computacional.md` (§5). El recorte reduce el coste un 62 % pero no hace viable la corrida por sí solo: acuerda un recorte adicional o una máquina más rápida con la revisora. No reduzcas métodos, muestra ni mecanismos por tu cuenta. |
 | `results_repeated_holdout.csv` / `results_by_repeat.csv` sobreescritos | Esas dos rutas son compartidas por todos los escenarios: el bucle de §4 las copia a `results_v2/<id>/` dentro del propio bucle (`|| break`), y las figuras a `results_v2/<id>/plots/`. En ejecuciones sueltas, usa el bloque de copia manual de §5 justo después de cada escenario. El checkpoint SÍ es por escenario, así que `--resume` no mezcla resultados. |
+| Se cortó SSH / `Session closed` / ¿sigue el proceso? | Con `nohup` o `setsid` (sección 9) el proceso sobrevive al cierre de SSH; sin `tmux`/`screen` (si existieran) comprueba al reconectar con `pgrep -af imputation_experiment_optuna`, `cat experiment.pid`/`cat matrix.pid`, `.experiment.lock` y `tail -n 20 experiment.log`. Si no está activo, relanza con `--resume` y el mismo `--n-repeats` (sección 9). |
 | Un escenario falla en silencio o `FALLO: faltan N de 13 escenarios ...` en `export_results.py` | `imputation_experiment_optuna.main()` propaga `SystemExit(1)` (`[AVISO]` de degradación NO es un fallo); el bucle de §4 usa `set -o pipefail` + `|| break` para detenerse y conservar las salidas ya copiadas. Mira el último `=== <id> ===` de `experiment.log`, relanza ESE escenario con §4 (`--resume`) y repite la exportación. `export_results.py` no escribe CSV parcial; `--allow-partial` es exclusivo de fixtures. |
+
+---
+
+## 9. Sesión persistente y reconexión SSH (sin tmux)
+
+La máquina destino puede **no tener `tmux` ni sudo**. Comprueba las utilidades
+disponibles antes de lanzar:
+
+```bash
+command -v tmux screen nohup setsid
+```
+
+`nohup` y `setsid` son de coreutils y están siempre; `tmux`/`screen` son
+opcionales. Si existieran, puedes usarlos (`tmux new -s exp`, `Ctrl-b d` para
+desacoplar y `tmux attach -t exp` para volver; `screen -S exp`, `Ctrl-a d` y
+`screen -r exp`). Sin ellos, usa `nohup`/`setsid`.
+
+### Lanzar el piloto desatendido
+
+```bash
+cd ~/Workspace/imputation_methods_comparation
+nohup .venv/bin/python -u imputation_experiment_optuna.py \
+  --scenario MCAR_20 --pilot --n-repeats 5 --resume \
+  >> experiment.log 2>&1 &
+echo $! > experiment.pid
+```
+
+- `nohup` ignora `SIGHUP` al cerrar SSH; `-u` evita el buffering de Python
+  en el log; `&` lo pasa a segundo plano y `$!` guarda el PID.
+- `setsid nohup ... &` desliga aún más (nueva sesión sin terminal de
+  control); también puedes ejecutar `disown` tras el `&`.
+- Al terminar, mueve el piloto fuera de `results_v2/` antes de la matriz
+  (sección 3).
+
+### Matriz de los 13 escenarios sin tmux
+
+Crea `run_matrix.sh` con el bucle completo (los 13 ids), que registra cada
+escenario y copia las salidas compartidas DENTRO del bucle, con
+`set -o pipefail` y `|| break` para detenerse ante el primer fallo:
+
+```bash
+cat > run_matrix.sh <<'EOF'
+#!/usr/bin/env bash
+set -o pipefail
+for id in MCAR_20 MCAR_30 MCAR_40 MCAR_50 MAR_20 MAR_30 MAR_40 MAR_50 \
+          MNAR_20 MNAR_30 MNAR_40 MNAR_50 SME_20; do
+  echo "=== $id $(date -Is) ===" >> experiment.log || break
+  .venv/bin/python -u imputation_experiment_optuna.py --scenario "$id" --n-repeats 30 --resume >> experiment.log 2>&1 || break
+  mkdir -p "results_v2/$id/plots" || break
+  cp imputation_experiment_optuna/results_repeated_holdout.csv "results_v2/$id/" || break
+  cp imputation_experiment_optuna/results_by_repeat.csv "results_v2/$id/" || break
+  cp imputation_experiment_optuna/plots/*.png "results_v2/$id/plots/" || break
+done
+echo "=== FIN $(date -Is) ===" >> experiment.log
+EOF
+chmod +x run_matrix.sh
+nohup bash run_matrix.sh > /dev/null 2>&1 &
+echo $! > matrix.pid
+```
+
+Puedes desconectar SSH inmediatamente: `bash run_matrix.sh` hereda el
+`nohup` y sigue en segundo plano. No uses `sudo` ni instales nada.
+
+### Al reconectar por SSH
+
+```bash
+cd ~/Workspace/imputation_methods_comparation
+pgrep -af imputation_experiment_optuna || echo "runner no activo"
+ps -p "$(cat matrix.pid 2>/dev/null)" -o pid,etime,cmd 2>/dev/null
+cat .experiment.lock 2>/dev/null; echo
+grep '^=== ' experiment.log | tail -3
+tail -n 20 experiment.log
+```
+
+Resumen de checkpoints por escenario (primera línea `meta` con `n_repeats`,
+líneas con `rep`/`finished_at`):
+
+```bash
+.venv/bin/python - <<'PY'
+import json, pathlib
+for f in sorted(pathlib.Path('results_v2').glob('*/checkpoint_repetitions.jsonl')):
+    recs = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+    meta = next((r for r in recs if 'n_repeats' in r), {})
+    reps = sorted(r['rep'] for r in recs if 'rep' in r)
+    last = max((r.get('finished_at','') for r in recs if 'rep' in r), default='-')
+    print(f"{f.parent.name:8s} {len(reps):2d}/{meta.get('n_repeats','?'):>2} reps  hechas={reps}  última={last}")
+PY
+```
+
+### Reanudar tras un corte
+
+- Relanza el MISMO escenario con el MISMO `--n-repeats` y `--resume`:
+  `--resume` salta las repeticiones ya escritas en el checkpoint; una
+  repetición interrumpida no se checkpointea y se rehace.
+- Si se paró el bucle, `grep '^=== ' experiment.log | tail -3` muestra el
+  último escenario; puedes relanzar `run_matrix.sh` entero (los escenarios
+  terminados salen en segundos) o ese escenario suelto con `--resume`.
+- Un `.experiment.lock` huérfano lo limpia el runner si su PID ya no existe;
+  si no, `rm .experiment.lock` (sección 8).
+- **No lances dos ejecuciones a la vez** (lock y checkpoints se corromperían).
