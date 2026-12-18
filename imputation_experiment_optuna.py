@@ -18,7 +18,36 @@ from clases import ImputationExperiment, TUNE_METHODS, stratified_sample_indices
 
 import tensorflow as tf
 
-gpus = tf.config.list_physical_devices('GPU')
+
+def configure_tf_gpu(tf_module=None):
+    """Sondea CUDA con una op mínima en /GPU:0 ANTES de set_memory_growth.
+
+    Modo driver 550 (CUDA 12.4): TF 2.21 trae CUDA 12.5, ve la GPU pero
+    ``cudaGetDevice()`` falla con «CUDA driver version is insufficient». Ocultar
+    la GPU con ``set_visible_devices([], 'GPU')`` hace que GAIN corra en CPU.
+    Es configuración de importación: no afecta a --dry-run ni a --smoke.
+    """
+    tf_module = tf_module if tf_module is not None else tf
+    gpus = tf_module.config.list_physical_devices('GPU')
+    if not gpus:
+        return []
+    try:
+        with tf_module.device('/GPU:0'):
+            tf_module.zeros([1])
+    except Exception as exc:
+        try:
+            tf_module.config.set_visible_devices([], 'GPU')
+        except RuntimeError as hide_exc:
+            # El sondeo fallido pudo inicializar el contexto de TF; la GPU
+            # sigue inutilizable, pero el aviso de degradación debe llegar.
+            print(f'[AVISO] no se pudo ocultar la GPU ({hide_exc}); GAIN en CPU')
+        print(f'[AVISO] driver insuficiente; GAIN en CPU '
+              f'({type(exc).__name__}: {exc})')
+        return []
+    return gpus
+
+
+gpus = configure_tf_gpu()
 if gpus:
     for g in gpus:
         tf.config.experimental.set_memory_growth(g, True)

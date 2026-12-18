@@ -60,12 +60,21 @@ runtime_s, energy_kwh, seed`, más las figuras. El esquema del checkpoint es
    `datasets/df_encoded.csv` primero y luego rutas alternativas; no hace falta
    editar el código.
 
-5. **GPU NVIDIA y CUDA 12.5**: driver de la rama 550 compatible con el stack
-   CUDA 12.5 fijado en `requeriments.txt`, NVML visible para `codecarbon`:
+5. **GPU NVIDIA: comprobar el driver, NO asumir CUDA 12.5**. El stack fijado en
+   `requeriments.txt` es CUDA 12.5 (`tensorflow[and-cuda]==2.21.0` +
+   `nvidia-*-cu12==12.5.*`), pero el driver de la rama 550 (p. ej.
+   `550.163.01`) es **CUDA 12.4**: según la compatibilidad de versión menor de
+   NVIDIA, CUDA 12.5 GA exige driver **≥ 555.42.02** y CUDA 13.x (torch
+   `+cu132`, CUDA 13.2, que `pip` puede instalar sin fijar) exige **≥ 580**.
+   La familia 12.x tiene suelo 525, pero eso NO hace compatible un runtime
+   12.5 con un driver 550. **No hace falta reinstalar ni actualizar el
+   driver**: el código degrada a CPU explícito y automático (modo driver 550,
+   sección 8), NVML sigue visible para `codecarbon`:
 
    ```bash
-   nvidia-smi                       # driver 550, CUDA 12.5, GPU visible
-   .venv/bin/python test_gpu.py     # debe imprimir GPU:0
+   nvidia-smi                       # driver 550 / CUDA 12.4: NO CUDA 12.5
+   .venv/bin/python test_gpu.py     # en modo driver 550 NO imprime GPU:0
+                                    # (GPU ocultada; síntoma esperado, §8)
    ```
 
 6. **Línea base archivada**: `imputation_experiment_optuna_v2_baseline/`
@@ -98,7 +107,8 @@ Desde la raíz del clon, con el entorno listo:
 - `diagnose_partition3.py --smoke` reproduce el diagnóstico sobre datos
   sintéticos 200x6 (incluida una columna de rango degenerado), sin dataset
   real, GPU, resultados ni escritura del informe del paper.
-- `test_gpu.py` es la comprobación de TensorFlow en `/GPU:0`.
+- `test_gpu.py` comprueba TensorFlow en `/GPU:0`: en modo driver 550 imprime
+  `CPU:0` porque la GPU queda ocultada (esperado; sección 8), no `GPU:0`.
 - Ninguna de estas comprobaciones debe dejar `results_v2/` con resultados,
   `.experiment.lock` ni `emissions.csv`.
 
@@ -404,7 +414,9 @@ paper debe incluirlas, y no sustituyas la figura real por un placeholder.
 | `ValueError: ... otra configuración; difieren: n_repeats` de `validate_meta` tras el piloto | **Es el paso esperado del piloto, no un fallo**: `n_repeats=5` del piloto frente a 30/10 de la matriz. Ya está previsto en la sección 3: `mv results_v2/MCAR_20 /tmp/opencode/piloto_MCAR_20_5reps` (FUERA de `results_v2/`) y relanza con el `--n-repeats` definitivo. No dejes un `<id>.old` dentro de `results_v2/`. |
 | `ValueError: El checkpoint pertenece a otro esquema de resultados` / `... otra configuración; difieren: ...` de `validate_meta` | Cambiaste `n_repeats`, `n_trials_optuna`, `tune_methods`, `results_schema`/`code_version` o `sme_rule` frente al `meta` guardado. No edites ni migres el checkpoint: **muévelo FUERA de `results_v2/`** (`mv results_v2/<id> /tmp/opencode/<id>_descartado`), conserva `RESULTS_SCHEMA=revision02-v3` y empieza de cero con el mismo comando. `export_results.py` omite con `[AVISO]` los directorios que no estén en `SCENARIOS_BY_ID`, así que un archivado accidental no aborta la exportación, pero no es excusa para dejarlos ahí. El checkpoint de la línea base de 5 reps está archivado y NUNCA se reanuda. |
 | `Ya hay un experimento ejecutándose (...)` o `.experiment.lock` obsoleto | `cat .experiment.lock` y `ps -p <pid>`: si el PID/host ya no existen, `rm .experiment.lock` (o deja que `acquire_experiment_lock` limpie el lock obsoleto por host/pid). No copies el lock de otra máquina ni lances dos corridas a la vez. |
-| `Could not find cuda drivers`, `CUDA_ERROR_NO_DEVICE`, `test_gpu.py` no imprime `GPU:0` | Falta GPU/driver de la rama 550 o el stack CUDA 12.5 no coincide. Comprueba `nvidia-smi`, reinstala con `pip install -r requeriments.txt` (fija `nvidia-*-cu12==12.5.*` y `tensorflow[and-cuda]==2.21.0`) y verifica `LD_LIBRARY_PATH` de los paquetes `nvidia-*-cu12` del `.venv`. Sin GPU los métodos deep degradan y los resultados no son comparables. |
+| `cudaGetDevice() failed. Status: CUDA driver version is insufficient for CUDA runtime version` (`InternalError` de TensorFlow al evaluar GAIN) | **Modo driver 550**: TF 2.21 trae CUDA 12.5 (≥ 555.42.02) y el driver 550 es CUDA 12.4. Causa: incompatibilidad de versión menor de CUDA, no una instalación rota. Solución automática, sin reinstalar: `configure_tf_gpu()` sondea una op mínima en `/GPU:0`, llama `tf.config.set_visible_devices([], 'GPU')` e imprime `[AVISO] driver insuficiente; GAIN en CPU`; GAIN se ejecuta en CPU. |
+| `RuntimeError: The NVIDIA driver on your system is too old (found version 12040)` (autoencoder/transformer/tabnet al hacer `.to(device_)`) | `torch` sin fijar en `pip` puede traer `+cu132` (CUDA 13.2, ≥ 580); `torch.cuda.is_available()` da True dentro de la suite (TF/PL cargados), pero `torch.cuda.init()` falla con el driver 550. Solución automática: `clases.resolve_torch_device` valida la inicialización real de CUDA (también para `device='cuda'` explícito) y devuelve `'cpu'` con un único `[DEGRADACIÓN] driver NVIDIA insuficiente ...` por proceso. **OPCIÓN** para recuperar GPU en los 3 métodos Torch: el wheel `torch==2.6.0+cu124` del índice `https://download.pytorch.org/whl/cu124/` con `--extra-index-url https://pypi.org/simple` (comando y advertencias de compatibilidad con PL/tabnet en `requeriments.txt`). GAIN sigue en CPU con el driver 550 porque TF exige ≥ 555. |
+| `Could not find cuda drivers`, `CUDA_ERROR_NO_DEVICE`, `test_gpu.py` imprime `CPU:0` | Con driver 550 es el **resultado esperado** de la degradación anterior (GPU ocultada), no un fallo de instalación: no reinstales `requeriments.txt` por esto. Si el driver fuera ≥ 580 (y ≥ 555 para TF), comprueba `nvidia-smi`, `test_gpu.py` y `LD_LIBRARY_PATH` de los `nvidia-*-cu12` del `.venv`. **Impacto**: sin GPU los métodos deep van en CPU (GAIN siempre), la matriz se encarece y las estimaciones de `docs/presupuesto_computacional.md` dejan de valer; el **piloto obligatorio** (§3) reestima `h/rep` y la regla de recorte **> 8 h/rep** (§3 y §5 del presupuesto) es la red de seguridad. |
 | `[DEGRADACIÓN] codecarbon sin NVML/GPU o incompatible` | `codecarbon`/NVML no arranca: `runtime_s` se mide siempre con `perf_counter`, `energy_kwh` queda NaN/celda vacía (jamás 0) en `efficiency` y en el CSV. El aviso se emite **una sola vez por proceso**. Comprueba `nvidia-smi` y `.venv/bin/python -c "import codecarbon"`. No aborta la corrida. |
 | Figuras `.pdf` no versionadas / `latexmk` falla por `images/metodologia.pdf` | `*.pdf` está en el `.gitignore` del paper, PERO la figura real (24 662 B) **sí está versionada en la rama `revision-02-resolucion`** desde Task 2 (`git add -f`); un clon de esa rama la trae. Comprueba `git -C "$PAPER" ls-files --error-unmatch images/metodologia.pdf` y recupérala de la propia rama con `git -C "$PAPER" show HEAD:images/metodologia.pdf > "$PAPER/images/metodologia.pdf"`. **No** la copies de un checkout `main` (puede no existir en destino) ni la sustituyas por un placeholder. Para exportar figuras plotly/Optuna a `.pdf` hace falta `kaleido==1.5.0`. |
 | `Option 'bitcode-mdindex-threshold' registered more than once!` + `LLVM ERROR: inconsistency in registered CommandLine options` + `Abortado` (SIGABRT, p. ej. en `test_deep_catalog_keys_point_to_real_classes` o al evaluar los 3 métodos deep) | **Conflicto de orden de importación, ya resuelto**: `triton._C` (transitivo de `torch`/`pytorch-lightning`) registra opciones `llvm::cl` que TF 2.21/XLA-MLIR ya había registrado, y se produce un doble registro si Triton se carga **DESPUÉS** de TensorFlow (Python 3.13.5, `tensorflow 2.21.0`, `triton 3.9.0`). `clases.py` precarga `import_torch_stack()` **antes** de `import tensorflow as tf`, así que `import clases` (lo primero que hace `imputation_experiment_optuna.py` y la suite) deja el stack deep cargado en orden seguro; sin torch se degrada a `{'torch': None, ...}` y no cambia nada. No desinstalar ni fijar Triton: es dependencia transitiva de torch. `TF_ENABLE_ONEDNN_OPTS=0` **sólo silencia los avisos de oneDNN** (diferencias de redondeo), **no evita el aborto**. Si reaparece: comprobar que nadie importa TF antes de `clases` y ejecutar `.venv/bin/python -m unittest discover -s tests -v` (guardia en `tests/test_triton_import_order.py`). |

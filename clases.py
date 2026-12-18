@@ -726,22 +726,65 @@ class MeanModeImputer(BaseEstimator, TransformerMixin):
         return np.where(np.isnan(X), self.fill_values_, X)
 
 
+_TORCH_DEVICE_WARNED = False
+
+
+def _warn_driver_insufficient(exc):
+    """Un único aviso de degradación por proceso (se llama por método y repetición)."""
+    global _TORCH_DEVICE_WARNED
+    if _TORCH_DEVICE_WARNED:
+        return
+    _TORCH_DEVICE_WARNED = True
+    print(f'[DEGRADACIÓN] driver NVIDIA insuficiente para la versión CUDA de '
+          f'torch ({type(exc).__name__}: {exc}); autoencoder/transformer/'
+          'tabnet usan CPU explícito. Ver GUIA_EJECUCION_REVISION02.md §8 '
+          '(modo driver 550).')
+
+
+def _cuda_initializes(torch):
+    """``cuda.is_available()`` no basta: con driver 550 da True y el init falla.
+
+    Se valida con ``torch.cuda.init()`` y un tensor mínimo en CUDA; cualquier
+    fallo de inicialización (driver viejo, CUDA/Triton roto) degrada a CPU con
+    un único aviso, en vez de reventar en ``.to(self.device_)``.
+    """
+    try:
+        if not torch.cuda.is_available():
+            return False
+        init = getattr(torch.cuda, 'init', None)
+        if init is not None:
+            init()
+        zeros = getattr(torch, 'zeros', None)
+        if zeros is not None:
+            zeros(1, device='cuda')
+        return True
+    except Exception as exc:  # RuntimeError (driver), OSError (.so), etc.
+        _warn_driver_insufficient(exc)
+        return False
+
+
 def resolve_torch_device(device=None, stack=None):
     """Dispositivo explícito para los modelos Torch (importación diferida).
 
     No toca ``tf.config.experimental.set_memory_growth``: la configuración de
     TensorFlow vive en imputation_experiment_optuna.py. Devuelve None si torch
     no está instalado, para que el adaptador degrade con aviso explícito (esta
-    máquina no tiene GPU ni las dependencias pesadas).
+    máquina no tiene GPU ni las dependencias pesadas). Para ``auto`` y para un
+    device ``cuda`` explícito se comprueba que CUDA INICIALIZA de verdad; si
+    el driver es insuficiente (rama 550 / CUDA 12.4 frente a torch cu132), se
+    devuelve ``'cpu'`` con un único ``[DEGRADACIÓN]`` por proceso. Un device
+    explícito distinto de cuda (p. ej. ``'cpu'``) se respeta sin sondeo.
     """
     stack = stack if stack is not None else import_torch_stack()
     torch = stack['torch']
     if torch is None:
         return None
     device = device or OLA_CONFIG['device']
-    if device != 'auto':
+    if device != 'auto' and not str(device).startswith('cuda'):
         return device
-    return 'cuda' if torch.cuda.is_available() else 'cpu'
+    if _cuda_initializes(torch):
+        return 'cuda' if device == 'auto' else device
+    return 'cpu'
 
 
 class TorchModelImputer(BaseEstimator, TransformerMixin):
