@@ -1,5 +1,7 @@
 # Importar librerías necesarias
 import os
+import re
+import subprocess
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -19,32 +21,85 @@ from clases import ImputationExperiment, TUNE_METHODS, stratified_sample_indices
 import tensorflow as tf
 
 
-def configure_tf_gpu(tf_module=None):
-    """Sondea CUDA con una op mínima en /GPU:0 ANTES de set_memory_growth.
+# NVIDIA CUDA Compatibility: suelo de driver por versión menor de CUDA
+# (CUDA 12.5 GA -> >= 555.42.02; CUDA 13.x -> >= 580).
+_MIN_DRIVER_CUDA = (((12, 5), (555, 42, 2)), ((13, 0), (580, 0, 0)))
 
-    Modo driver 550 (CUDA 12.4): TF 2.21 trae CUDA 12.5, ve la GPU pero
-    ``cudaGetDevice()`` falla con «CUDA driver version is insufficient». Ocultar
-    la GPU con ``set_visible_devices([], 'GPU')`` hace que GAIN corra en CPU.
+
+def _parse_version(texto):
+    """``'12.5.1'``/``'550.163.01'`` -> tupla de enteros; None si no se parsea."""
+    m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?', texto or '')
+    return tuple(int(p or 0) for p in m.groups()) if m else None
+
+
+def _driver_cuda_info():
+    """(CUDA máxima del driver, versión del driver) de la cabecera nvidia-smi."""
+    try:
+        out = subprocess.run(['nvidia-smi'], capture_output=True, text=True,
+                             timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    texto = getattr(out, 'stdout', None) or ''
+    texto = texto.decode('utf-8', 'replace') if isinstance(texto, bytes) else str(texto)
+    cuda = re.search(r'CUDA Version:\s*(\d+\.\d+)', texto)
+    driver = re.search(r'Driver Version:\s*(\d+\.\d+(?:\.\d+)?)', texto)
+    return (_parse_version(cuda.group(1)) if cuda else None,
+            _parse_version(driver.group(1)) if driver else None)
+
+
+def _driver_insuficiente(tf_module):
+    """Comparación ESTÁTICA: sin ejecutar ninguna op de TensorFlow.
+
+    ``tf.sysconfig.get_build_info()['cuda_version']`` es el CUDA del runtime de
+    TF; ``CUDA Version`` de nvidia-smi es el máximo que soporta el driver. Con
+    driver 550 (12.4) y TF cu12.5 (12.5) el driver es insuficiente. Si no se
+    puede determinar (sin nvidia-smi o versión no parseable) devuelve False:
+    no ocultar antes que degradar en falso.
+    """
+    try:
+        tf_cuda = _parse_version(
+            tf_module.sysconfig.get_build_info().get('cuda_version'))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if tf_cuda is None:
+        return False
+    driver_cuda, driver_version = _driver_cuda_info()
+    if driver_cuda is None:
+        return False
+    if driver_cuda[:2] < tf_cuda[:2]:
+        return True
+    for desde, minimo in _MIN_DRIVER_CUDA:
+        if tf_cuda[:2] >= desde and driver_version is not None \
+                and driver_version < minimo:
+            return True
+    return False
+
+
+def configure_tf_gpu(tf_module=None):
+    """Oculta la GPU si el driver es insuficiente, ANTES de cualquier op de TF.
+
+    Un sondeo eager (`tf.zeros` en /GPU:0) inicializaría el contexto de TF 2.21
+    y haría fallar tanto `set_visible_devices` como `set_memory_growth` con
+    «cannot be modified after being initialized». Por eso la compatibilidad se
+    decide de forma ESTÁTICA (build info de TF + cabecera de nvidia-smi), sin
+    operaciones: así el ocultado y el memory growth siempre llegan a tiempo.
     Es configuración de importación: no afecta a --dry-run ni a --smoke.
     """
     tf_module = tf_module if tf_module is not None else tf
     gpus = tf_module.config.list_physical_devices('GPU')
     if not gpus:
         return []
+    if not _driver_insuficiente(tf_module):
+        return gpus
     try:
-        with tf_module.device('/GPU:0'):
-            tf_module.zeros([1])
-    except Exception as exc:
-        try:
-            tf_module.config.set_visible_devices([], 'GPU')
-        except RuntimeError as hide_exc:
-            # El sondeo fallido pudo inicializar el contexto de TF; la GPU
-            # sigue inutilizable, pero el aviso de degradación debe llegar.
-            print(f'[AVISO] no se pudo ocultar la GPU ({hide_exc}); GAIN en CPU')
-        print(f'[AVISO] driver insuficiente; GAIN en CPU '
-              f'({type(exc).__name__}: {exc})')
-        return []
-    return gpus
+        tf_module.config.set_visible_devices([], 'GPU')
+    except RuntimeError as exc:
+        print(f'[AVISO] driver insuficiente: no se pudo ocultar la GPU ({exc}); '
+              'la GPU SIGUE VISIBLE y la degradación a CPU NO está garantizada')
+        return gpus
+    print('[AVISO] driver insuficiente; GAIN en CPU (GPU ocultada antes de '
+          'inicializar TensorFlow)')
+    return []
 
 
 gpus = configure_tf_gpu()

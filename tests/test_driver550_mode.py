@@ -7,6 +7,9 @@ revienta con ``cudaGetDevice() failed`` y los 3 métodos Torch con
 Aquí se simulan ambos stacks (sin torch real, sin GPU, sin dataset) y se
 comprueba la degradación, el aviso único, el respeto a `cpu`, la cobertura
 de la guía/requerimientos/presupuesto y que la precarga previa a TF sigue.
+La configuración de GPU de TF se decide de forma ESTÁTICA (build info +
+nvidia-smi), sin ninguna op eager: cualquier `tf.zeros`/equivalente hace
+fallar el TF simulado en los tests.
 """
 
 import contextlib
@@ -52,24 +55,79 @@ def falla(exc):
     return _falla
 
 
-def fake_tf(gpus=("GPU:0",), probe_exc=None, hide_exc=None):
-    """TF simulado: el sondeo en /GPU:0 y el ocultado pueden fallar."""
-    return SimpleNamespace(
-        config=SimpleNamespace(
-            list_physical_devices=MagicMock(return_value=list(gpus)),
-            set_visible_devices=MagicMock(side_effect=hide_exc),
-            experimental=SimpleNamespace(set_memory_growth=MagicMock()),
-        ),
-        device=MagicMock(return_value=contextlib.nullcontext()),
-        zeros=MagicMock(side_effect=probe_exc),
-    )
+class _FakeTF:
+    """TF simulado: cualquier op eager (`tf.zeros`, `tf.device`, ...) revienta.
+
+    Registra TODAS las llamadas de configuración para poder exigir el orden
+    `list_physical_devices` -> `get_build_info` -> `set_visible_devices` ->
+    `set_memory_growth` y la ausencia de ops antes de configurar dispositivos.
+    """
+
+    def __init__(self, gpus=("GPU:0",), cuda_version="12.5.1", hide_exc=None):
+        self.calls = []
+        self._gpus = list(gpus)
+        self._cuda_version = cuda_version
+        self._hide_exc = hide_exc
+        self.config = SimpleNamespace(
+            list_physical_devices=self._list_physical_devices,
+            set_visible_devices=self._set_visible_devices,
+            experimental=SimpleNamespace(set_memory_growth=self._set_memory_growth),
+        )
+        self.sysconfig = SimpleNamespace(get_build_info=self._get_build_info)
+
+    def _list_physical_devices(self, kind):
+        self.calls.append(("list_physical_devices", kind))
+        return list(self._gpus)
+
+    def _set_visible_devices(self, devices, kind):
+        self.calls.append(("set_visible_devices", devices, kind))
+        if self._hide_exc is not None:
+            raise self._hide_exc
+
+    def _set_memory_growth(self, device, value):
+        self.calls.append(("set_memory_growth", device, value))
+
+    def _get_build_info(self):
+        self.calls.append(("get_build_info",))
+        return {"cuda_version": self._cuda_version}
+
+    def __getattr__(self, name):
+        def op_eager_prohibida(*args, **kwargs):
+            self.calls.append(("op_eager", name))
+            raise AssertionError(
+                f"op eager de TF ejecutada antes de configurar dispositivos: {name}")
+        return op_eager_prohibida
 
 
-def importar_script_con_tf(falso, nombre):
-    """Reejecuta el bloque TF de importación del script con `tensorflow` falso."""
+def smi(cuda="12.4", driver="550.163.01", stdout=None):
+    """Cabecera de `nvidia-smi` simulada (CUDA Version / Driver Version)."""
+    texto = stdout if stdout is not None else (
+        f"| NVIDIA-SMI {driver}  Driver Version: {driver}  CUDA Version: {cuda} |\n")
+    return SimpleNamespace(stdout=texto, stderr="", returncode=0)
+
+
+def run_smi(*args, **kwargs):
+    return MagicMock(return_value=smi(*args, **kwargs))
+
+
+def configurar(falso, run=None):
+    """`configure_tf_gpu` con `subprocess.run` simulado -> (gpus, salida)."""
+    if run is None:
+        run = run_smi()
+    with patch("subprocess.run", run), \
+            contextlib.redirect_stdout(io.StringIO()) as out:
+        gpus = script.configure_tf_gpu(falso)
+    return gpus, out.getvalue()
+
+
+def importar_script_con_tf(falso, nombre, run=None):
+    """Reejecuta el bloque TF de importación del script con tf y subprocess falsos."""
+    if run is None:
+        run = MagicMock(side_effect=FileNotFoundError("nvidia-smi"))
     spec = importlib.util.spec_from_file_location(nombre, SCRIPT_SRC)
     modulo = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {"tensorflow": falso, nombre: modulo}), \
+            patch("subprocess.run", run), \
             contextlib.redirect_stdout(io.StringIO()) as out:
         spec.loader.exec_module(modulo)
     return modulo, out.getvalue()
@@ -150,59 +208,155 @@ class TorchDevice550Tests(unittest.TestCase):
         growth.assert_not_called()
 
 
-class TfProbe550Tests(unittest.TestCase):
-    def test_probe_fallido_oculta_gpu_y_aviso_gain_cpu(self):
-        falso = fake_tf(probe_exc=RuntimeError(
-            "cudaGetDevice() failed. Status: CUDA driver version is insufficient "
-            "for CUDA runtime version"))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            gpus = script.configure_tf_gpu(falso)
+class TfStaticConfig550Tests(unittest.TestCase):
+    """Sin op eager: decisión estática y orden de la configuración de GPUs."""
+
+    def sin_ops_eager(self, falso):
+        self.assertNotIn("op_eager", [c[0] for c in falso.calls],
+                         f"se ejecutó una op eager de TF: {falso.calls}")
+
+    def orden_de_configuracion(self, falso):
+        nombres = [c[0] for c in falso.calls]
+        self.sin_ops_eager(falso)
+        self.assertEqual(nombres[0], "list_physical_devices")
+        self.assertIn("get_build_info", nombres)
+        self.assertLess(nombres.index("list_physical_devices"),
+                        nombres.index("get_build_info"))
+        if "set_visible_devices" in nombres:
+            self.assertLess(nombres.index("get_build_info"),
+                            nombres.index("set_visible_devices"))
+        if "set_memory_growth" in nombres:
+            self.assertLess(nombres.index("get_build_info"),
+                            nombres.index("set_memory_growth"))
+            if "set_visible_devices" in nombres:
+                self.assertLess(nombres.index("set_visible_devices"),
+                                nombres.index("set_memory_growth"))
+
+    def test_driver_insuficiente_oculta_gpu_sin_ops_eager(self):
+        falso = _FakeTF()
+        gpus, salida = configurar(falso, run_smi())
         self.assertEqual(gpus, [])
-        falso.config.set_visible_devices.assert_called_once_with([], "GPU")
-        falso.device.assert_called_once_with("/GPU:0")
-        self.assertIn("[AVISO] driver insuficiente; GAIN en CPU", out.getvalue())
-        self.assertIn("cudaGetDevice() failed", out.getvalue())
-
-    def test_probe_correcto_no_oculta_la_gpu(self):
-        falso = fake_tf(gpus=("GPU:0", "GPU:1"))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            gpus = script.configure_tf_gpu(falso)
-        self.assertEqual(gpus, ["GPU:0", "GPU:1"])
-        falso.config.set_visible_devices.assert_not_called()
-        self.assertNotIn("driver insuficiente", out.getvalue())
-
-    def test_sin_gpu_visible_no_hay_sondeo(self):
-        falso = fake_tf(gpus=())
-        self.assertEqual(script.configure_tf_gpu(falso), [])
-        falso.zeros.assert_not_called()
-        falso.config.set_visible_devices.assert_not_called()
-
-    def test_ocultado_que_falla_no_impide_el_aviso(self):
-        falso = fake_tf(probe_exc=RuntimeError("driver insuficiente"),
-                        hide_exc=RuntimeError(
-                            "Visible devices cannot be modified after being initialized"))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(script.configure_tf_gpu(falso), [])
-        self.assertIn("[AVISO] driver insuficiente; GAIN en CPU", out.getvalue())
-        self.assertIn("no se pudo ocultar la GPU", out.getvalue())
-
-    def test_bloque_de_importacion_con_tf_fallido(self):
-        """Con TF simulado: se oculta la GPU y NO se llama set_memory_growth."""
-        falso = fake_tf(probe_exc=RuntimeError("cudaGetDevice() failed"))
-        modulo, salida = importar_script_con_tf(falso, "_driver550_script_fallo")
-        self.assertEqual(modulo.gpus, [])
-        falso.config.set_visible_devices.assert_called_once_with([], "GPU")
-        falso.config.experimental.set_memory_growth.assert_not_called()
+        self.assertEqual(falso.calls, [
+            ("list_physical_devices", "GPU"),
+            ("get_build_info",),
+            ("set_visible_devices", [], "GPU"),
+        ])
+        self.orden_de_configuracion(falso)
         self.assertIn("[AVISO] driver insuficiente; GAIN en CPU", salida)
+        self.assertIn("GPU ocultada", salida)
+        self.assertNotIn("set_memory_growth", [c[0] for c in falso.calls])
 
-    def test_bloque_de_importacion_con_tf_sano(self):
-        """Con CUDA usable: GPU visible y set_memory_growth tras el sondeo."""
-        falso = fake_tf()
-        modulo, salida = importar_script_con_tf(falso, "_driver550_script_ok")
+    def test_driver_suficiente_no_oculta_la_gpu(self):
+        falso = _FakeTF(gpus=("GPU:0", "GPU:1"))
+        gpus, salida = configurar(falso, run_smi("12.8", "580.65.06"))
+        self.assertEqual(gpus, ["GPU:0", "GPU:1"])
+        self.assertNotIn("set_visible_devices", [c[0] for c in falso.calls])
+        self.orden_de_configuracion(falso)
+        self.assertNotIn("driver insuficiente", salida)
+
+    def test_tabla_conocida_de_driver_por_version_cuda(self):
+        # El header puede anunciar CUDA suficiente con un driver viejo:
+        # CUDA 12.5 GA exige >= 555.42.02 y CUDA 13.x exige >= 580.
+        for cuda_tf, cuda_smi, driver in (("12.5.1", "12.5", "550.163.01"),
+                                         ("13.2.0", "13.2", "570.00.00")):
+            with self.subTest(cuda_tf=cuda_tf):
+                falso = _FakeTF(cuda_version=cuda_tf)
+                gpus, salida = configurar(falso, run_smi(cuda_smi, driver))
+                self.assertEqual(gpus, [])
+                self.assertIn(("set_visible_devices", [], "GPU"), falso.calls)
+                self.orden_de_configuracion(falso)
+                self.assertIn("driver insuficiente", salida)
+
+    def test_nvidia_smi_ausente_no_oculta(self):
+        falso = _FakeTF()
+        gpus, salida = configurar(
+            falso, MagicMock(side_effect=FileNotFoundError("nvidia-smi")))
+        self.assertEqual(gpus, ["GPU:0"])
+        self.assertNotIn("set_visible_devices", [c[0] for c in falso.calls])
+        self.orden_de_configuracion(falso)
+        self.assertNotIn("driver insuficiente", salida)
+
+    def test_version_no_parseable_no_oculta(self):
+        falso = _FakeTF()
+        gpus, salida = configurar(falso, run_smi(stdout="sin cabecera CUDA"))
+        self.assertEqual(gpus, ["GPU:0"])
+        self.assertNotIn("set_visible_devices", [c[0] for c in falso.calls])
+        self.orden_de_configuracion(falso)
+        self.assertNotIn("driver insuficiente", salida)
+
+    def test_sin_gpu_visible_no_consulta_driver(self):
+        falso = _FakeTF(gpus=())
+        run = MagicMock()
+        with patch("subprocess.run", run):
+            self.assertEqual(script.configure_tf_gpu(falso), [])
+        run.assert_not_called()
+        self.assertEqual(falso.calls, [("list_physical_devices", "GPU")])
+        self.sin_ops_eager(falso)
+
+    def test_sin_ops_eager_y_orden_en_todos_los_escenarios(self):
+        ocultado = RuntimeError(
+            "Visible devices cannot be modified after being initialized")
+        casos = (
+            ("insuficiente", _FakeTF(), run_smi()),
+            ("suficiente", _FakeTF(), run_smi("12.8", "580.65.06")),
+            ("ocultado falla", _FakeTF(hide_exc=ocultado), run_smi()),
+            ("sin nvidia-smi", _FakeTF(),
+             MagicMock(side_effect=FileNotFoundError("nvidia-smi"))),
+            ("sin CUDA en build", _FakeTF(cuda_version=""), run_smi()),
+        )
+        for etiqueta, falso, run in casos:
+            with self.subTest(caso=etiqueta), \
+                    patch("subprocess.run", run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                script.configure_tf_gpu(falso)
+            self.orden_de_configuracion(falso)
+
+    def test_bloque_de_importacion_driver_insuficiente(self):
+        """Bloque real: oculta ANTES de set_memory_growth, sin ops eager."""
+        falso = _FakeTF()
+        modulo, salida = importar_script_con_tf(falso, "_driver550_r1_fallo", run_smi())
+        self.assertEqual(modulo.gpus, [])
+        self.assertEqual([c[0] for c in falso.calls], [
+            "list_physical_devices", "get_build_info", "set_visible_devices"])
+        self.orden_de_configuracion(falso)
+        self.assertIn("[AVISO] driver insuficiente; GAIN en CPU", salida)
+        self.assertIn("[AVISO] No hay GPU visible", salida)
+
+    def test_bloque_de_importacion_driver_suficiente(self):
+        """Con driver compatible: set_memory_growth funciona (no hay contexto eager)."""
+        falso = _FakeTF()
+        modulo, salida = importar_script_con_tf(
+            falso, "_driver550_r1_ok", run_smi("12.8", "580.65.06"))
         self.assertEqual(modulo.gpus, ["GPU:0"])
-        falso.config.set_visible_devices.assert_not_called()
-        falso.config.experimental.set_memory_growth.assert_called_once_with("GPU:0", True)
+        self.assertEqual([c[0] for c in falso.calls], [
+            "list_physical_devices", "get_build_info", "set_memory_growth"])
+        self.orden_de_configuracion(falso)
+        self.assertIn(("set_memory_growth", "GPU:0", True), falso.calls)
+        self.assertIn("[INFO]", salida)
         self.assertNotIn("[AVISO] driver insuficiente", salida)
+
+    def test_bloque_de_importacion_sin_nvidia_smi(self):
+        falso = _FakeTF()
+        modulo, salida = importar_script_con_tf(falso, "_driver550_r1_sin_smi")
+        self.assertEqual(modulo.gpus, ["GPU:0"])
+        self.assertIn(("set_memory_growth", "GPU:0", True), falso.calls)
+        self.orden_de_configuracion(falso)
+        self.assertNotIn("driver insuficiente", salida)
+
+    def test_bloque_de_importacion_ocultado_fallido_aviso_sin_garantia(self):
+        """Sin ocultado no hay garantía de CPU: el aviso debe decirlo."""
+        falso = _FakeTF(hide_exc=RuntimeError(
+            "Visible devices cannot be modified after being initialized"))
+        modulo, salida = importar_script_con_tf(
+            falso, "_driver550_r1_ocultado_falla", run_smi())
+        self.assertEqual(modulo.gpus, ["GPU:0"])
+        self.assertEqual([c[0] for c in falso.calls], [
+            "list_physical_devices", "get_build_info",
+            "set_visible_devices", "set_memory_growth"])
+        self.orden_de_configuracion(falso)  # ocultado ANTES de memory growth
+        self.assertIn("GPU SIGUE VISIBLE", salida)
+        self.assertIn("NO está garantizada", salida)
+        self.assertNotIn("GAIN en CPU", salida)
 
 
 class Documentacion550Tests(unittest.TestCase):
