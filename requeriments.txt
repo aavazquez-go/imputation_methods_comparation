@@ -56,6 +56,14 @@ plotly==7.1.0
 # pytorch-lightning aporta LightningModule y pytorch-tabnet el TabNet real;
 # ambos se importan (con guardas de ImportError) en clases.import_torch_stack.
 # Sin ellos, o sin torch, los 3 metodos deep se DEGRADAN con aviso explicito.
+# NOTA (Task 14): `triton` llega como dependencia TRANSITIVA de torch (via
+# pytorch-lightning, triton._C). NO fijarlo ni desinstalarlo. Con Python 3.13
+# y TensorFlow 2.21 debe cargarse ANTES de TF: si entra despues, aborta con
+# "Option 'bitcode-mdindex-threshold' registered more than once!" (doble
+# registro de opciones llvm::cl frente a XLA/MLIR de TF). clases.py resuelve
+# el orden precargando import_torch_stack() antes de import tensorflow as tf;
+# TF_ENABLE_ONEDNN_OPTS=0 solo silencia los avisos oneDNN, no evita el aborto.
+# Ver GUIA_EJECUCION_REVISION02.md (seccion 8, resolucion de problemas).
 # autoencoder/transformer/tabnet -> torch, pytorch-lightning, pytorch-tabnet
 torch
 pytorch-lightning

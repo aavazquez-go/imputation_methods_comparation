@@ -357,6 +357,16 @@ class SafeMinMaxScaler(MinMaxScaler):
 
 # Implementación de GAIN (TensorFlow 2.x).
 #    Si TensorFlow no está disponible, se usa imputación por la media como fallback.
+# Precarga del stack deep ANTES de TensorFlow: con Python 3.13 y TF 2.21,
+# pytorch-lightning carga triton._C, que registra opciones llvm::cl; si Triton
+# entra DESPUÉS de TF (XLA/MLIR ya registró las suyas) el proceso aborta con
+# "Option 'bitcode-mdindex-threshold' registered more than once!" / LLVM ERROR.
+# import_torch_stack() se degrada a {'torch': None, ...} sin torch instalado,
+# así que el orden de importación es lo único que cambia aquí. clases.py se
+# importa antes que TF en imputation_experiment_optuna.py y en la suite: este
+# único punto cubre --smoke, --dry-run y la matriz real de la máquina destino.
+import_torch_stack()
+
 try:
     import tensorflow as tf
     from tensorflow.keras import layers, models, optimizers
