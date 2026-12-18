@@ -452,7 +452,7 @@ desacoplar y `tmux attach -t exp` para volver; `screen -S exp`, `Ctrl-a d` y
 ### Lanzar el piloto desatendido
 
 ```bash
-cd ~/Workspace/imputation_methods_comparation
+cd /ruta/a/imputation_methods_comparation
 nohup .venv/bin/python -u imputation_experiment_optuna.py \
   --scenario MCAR_20 --pilot --n-repeats 5 --resume \
   >> experiment.log 2>&1 &
@@ -498,7 +498,7 @@ Puedes desconectar SSH inmediatamente: `bash run_matrix.sh` hereda el
 ### Al reconectar por SSH
 
 ```bash
-cd ~/Workspace/imputation_methods_comparation
+cd /ruta/a/imputation_methods_comparation
 pgrep -af imputation_experiment_optuna || echo "runner no activo"
 ps -p "$(cat matrix.pid 2>/dev/null)" -o pid,etime,cmd 2>/dev/null
 cat .experiment.lock 2>/dev/null; echo

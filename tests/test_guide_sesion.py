@@ -44,6 +44,16 @@ class GuideSesionPersistenteTests(unittest.TestCase):
         # Ningún comando de §9 invoca sudo ni instala paquetes.
         self.assertNotRegex(self.s9, r"(?m)^\s*sudo\b")
         self.assertNotRegex(self.s9, r"(?m)^\s*(apt|apt-get|yum|dnf)\b")
+        # Sin rutas personales hardcodeadas: misma convención que §4.
+        self.assertNotIn("~/Workspace", self.s9)
+        self.assertNotRegex(self.s9, r"~/[^\s`]+")
+        self.assertEqual(
+            self.s9.count("cd /ruta/a/imputation_methods_comparation"), 2)
+        for bloque in self.bloques:
+            if "experiment.pid" in bloque and "--pilot" in bloque:
+                self.assertIn("cd /ruta/a/imputation_methods_comparation", bloque)
+            if "pgrep -af imputation_experiment_optuna" in bloque:
+                self.assertIn("cd /ruta/a/imputation_methods_comparation", bloque)
 
     def test_utilidades_y_lanzamiento_desatendido(self):
         self.assertIn("command -v tmux screen nohup setsid", self.s9)
