@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -119,6 +121,12 @@ class ResumeTests(unittest.TestCase):
 
 
     def test_failed_repetition_is_not_checkpointed(self):
+        """Nuevo contrato: un fallo DE MÉTODO no descarta la repetición.
+
+        La repetición se checkpointea con NaN/null en el método fallido y
+        ``failed_methods``; al reanudar NO se re-ejecuta. Un fallo fatal fuera
+        del bucle de métodos (abajo) sí sigue sin checkpointearse.
+        """
         cp = Checkpoint(self.path)
         cp.validate_meta(META)
         exp = make_experiment()
@@ -131,12 +139,61 @@ class ResumeTests(unittest.TestCase):
                 raise RuntimeError("fallo transitorio")
             return original(mname, params)
 
-        with patch.object(exp, "_build_imputer_with_params", side_effect=flaky):
+        with patch.object(exp, "_build_imputer_with_params", side_effect=flaky), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
             exp.run_experiment_repeated_holdout(
                 tiny_X(), n_repeats=2, tune_methods=[], checkpoint=cp, resume=True
             )
+        self.assertIn("[AVISO] repetición 1 con métodos fallidos: mean",
+                      out.getvalue())
         recs = [r for r in self.read_records() if "rep" in r]
-        self.assertEqual([r["rep"] for r in recs], [2])
+        self.assertEqual([r["rep"] for r in recs], [1, 2])
+        self.assertEqual(recs[0]["failed_methods"], ["mean"])
+        self.assertTrue(all(v is None for v in recs[0]["results"]["mean"].values()))
+        self.assertNotIn("failed_methods", recs[1])
+        self.assertTrue(np.isfinite(recs[1]["results"]["mean"]["mse"]))
+
+        # Reanudar no re-ejecuta ni la rep 1 (fallida) ni la rep 2.
+        exp2 = make_experiment()
+        with patch.object(exp2, "_build_imputer_with_params",
+                          side_effect=AssertionError("no debe re-ejecutarse")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            resumed = exp2.run_experiment_repeated_holdout(
+                tiny_X(), n_repeats=2, tune_methods=[], checkpoint=cp, resume=True)
+        self.assertIn("[AVISO] repetición 1 ya completada con métodos fallidos: mean",
+                      out.getvalue())
+        vals = resumed["by_repeat"]["mean"]
+        self.assertEqual(len(vals), 2)
+        self.assertTrue(all(v is None for v in vals[0].values()))
+        self.assertTrue(np.isfinite(vals[1]["mse"]))
+
+    def test_fatal_repetition_failure_is_not_checkpointed(self):
+        """Una excepción fuera del bucle de métodos no escribe la repetición."""
+        import missingness
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        exp = make_experiment()
+        original = missingness.ampute
+        calls = {"n": 0}
+
+        def fatal_first(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("fallo fatal de la repetición")
+            return original(*args, **kwargs)
+
+        with patch("missingness.ampute", side_effect=fatal_first), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "fallo fatal"):
+                exp.run_experiment_repeated_holdout(
+                    tiny_X(), n_repeats=2, tune_methods=[], checkpoint=cp,
+                    resume=True)
+        self.assertEqual([r for r in self.read_records() if "rep" in r], [])
+        # Al reanudar, la repetición 1 pendiente se rehace y se comprueba.
+        resumed = self.run_three(self.path)
+        recs = [r for r in self.read_records() if "rep" in r]
+        self.assertEqual([r["rep"] for r in recs], [1, 2, 3])
+        self.assertEqual(len(resumed.repeated_results["by_repeat"]["mean"]), 3)
 
 
 class PlotGuardTests(unittest.TestCase):

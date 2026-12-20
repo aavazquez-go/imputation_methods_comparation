@@ -236,7 +236,8 @@ class Checkpoint:
                 f"difieren: {', '.join(differing)}"
             )
 
-    def append_rep(self, rep, rep_seed, results, best_params, efficiency=None):
+    def append_rep(self, rep, rep_seed, results, best_params, efficiency=None,
+                   failed_methods=None):
         """Guarda una repetición con el esquema completo ``RESULT_METRICS`` (Task 8).
 
         Las métricas ausentes se escriben como ``null`` de forma explícita: así
@@ -244,6 +245,11 @@ class Checkpoint:
         introduce un 0 silencioso en ``error_rate_categorical``. ``efficiency``
         es opcional: ``{metodo: {runtime_s, energy_kwh}}`` medido por
         ``analysis.measure_energy`` (Task 10); se normaliza igual que el resto.
+
+        ``failed_methods`` es opcional y retrocompatible: si hay métodos
+        fallidos en la repetición (resultados ``null``/NaN) se guarda la lista
+        en ``"failed_methods"``; las repeticiones sin fallos y los registros
+        antiguos no llevan la clave y ``load()`` los sigue aceptando.
         """
         normalized = {
             method: {key: (result or {}).get(key) for key in RESULT_METRICS}
@@ -256,6 +262,8 @@ class Checkpoint:
             "results": normalized,
             "best_params": best_params,
         }
+        if failed_methods:
+            record["failed_methods"] = list(failed_methods)
         if efficiency is not None:
             record["efficiency"] = {
                 method: {key: (values or {}).get(key)

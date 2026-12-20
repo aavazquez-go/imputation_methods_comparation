@@ -248,6 +248,36 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(sorted(df.repetition.unique()), [1, 2, 3])
         self.assertEqual(pd.read_csv(out).shape, df.shape)
 
+    def test_export_handles_failed_method_nan(self):
+        """Un método fallido (NaN/null) se exporta como celda vacía, sin romper.
+
+        El test de «0 NaN» de ``test_result_schema`` aplica sólo a fixtures sin
+        fallos; un fallo de método deja NaN por diseño en sus métricas.
+        """
+        root = fixture_root(self.tmp.name)
+        path = os.path.join(root, "MCAR_20", "checkpoint_repetitions.jsonl")
+        cp = Checkpoint(path)
+        results = {m: {k: 0.2 for k in RESULT_METRICS} for m in METHODS}
+        results["gain"] = {k: np.nan for k in RESULT_METRICS}
+        efficiency = {m: {"runtime_s": 0.4, "energy_kwh": 0.0001}
+                      for m in METHODS if m != "gain"}
+        cp.append_rep(3, SEEDS[2], results, {}, efficiency=efficiency,
+                      failed_methods=["gain"])
+        out = os.path.join(self.tmp.name, "con_fallo.csv")
+        df = export_results.export(root, out)
+        failed = df[(df.method == "gain") & (df.repetition == 3)]
+        self.assertEqual(len(failed), 1)
+        for column in ("mae", "error_rate", "mse", "runtime_s", "energy_kwh"):
+            self.assertTrue(np.isnan(failed.iloc[0][column]), column)
+            self.assertNotEqual(failed.iloc[0][column], 0.0)
+        csv = pd.read_csv(out)
+        row = csv[(csv.method == "gain") & (csv.repetition == 3)]
+        self.assertEqual(len(row), 1)
+        for column in ("mae", "error_rate", "mse", "runtime_s", "energy_kwh"):
+            self.assertTrue(pd.isna(row.iloc[0][column]), column)
+        self.assertEqual(Checkpoint(path).load().reps[3]["failed_methods"],
+                         ["gain"])
+
     def test_checkpoint_writes_strict_json(self):
         """Checkpoint.append_rep normaliza np.nan a null (sin literal NaN)."""
         cp = Checkpoint(os.path.join(self.tmp.name, "cp.jsonl"))

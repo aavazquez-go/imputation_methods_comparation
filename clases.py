@@ -1,5 +1,6 @@
 # Importar librerías necesarias
 import os
+import sys
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -162,6 +163,10 @@ OLA_CONFIG = {
     'tabnet_n_d': 8,
     'tabnet_n_a': 8,
     'tabnet_n_steps': 3,
+    # Mini-lote de los 3 modelos Torch (fit y transform). No colisiona con
+    # `batch_size` de GAIN; 512 limita la máscara de atención del transformer a
+    # 512·nhead·p² floats (~27 MiB con nhead=4, p=57) en vez de ~1,8 GiB.
+    'torch_batch_size': 512,
     'device': 'auto',
 }
 
@@ -177,6 +182,7 @@ _DEEP_DEFAULTS = {
     'tabnet_n_d': OLA_CONFIG['tabnet_n_d'],
     'tabnet_n_a': OLA_CONFIG['tabnet_n_a'],
     'tabnet_n_steps': OLA_CONFIG['tabnet_n_steps'],
+    'torch_batch_size': OLA_CONFIG['torch_batch_size'],
     'device': OLA_CONFIG['device'],
 }
 
@@ -288,6 +294,45 @@ def transformer_attention_mask(observed, nhead):
         missing_keys = ~observed[i]
         mask[i * nhead:(i + 1) * nhead, :, missing_keys] = -np.inf
     return mask
+
+
+def torch_row_batches(n_rows, batch_size):
+    """Particiones contiguas ``(start, stop)`` de hasta ``batch_size`` filas.
+
+    Se usa en ``transform`` (también admite lotes de 1 fila sin problema).
+    """
+    n_rows = int(n_rows)
+    batch_size = max(1, int(batch_size))
+    return [(start, min(start + batch_size, n_rows))
+            for start in range(0, n_rows, batch_size)]
+
+
+def torch_training_batches(n_rows, batch_size, rng=None):
+    """Índices permutados por época en lotes de hasta ``batch_size`` filas.
+
+    Evita un lote final de tamaño 1 (BatchNorm de TabNet): en vez de dejar un
+    resto de 1 fila (que se descartaría o fusionaría superando el límite) se
+    reparte el total en ``ceil(n_rows / batch_size)`` lotes casi iguales, todos
+    ``<= batch_size`` y sin perder ninguna fila. Con ``batch_size >= 3`` ningún
+    lote queda de 1 fila salvo que el conjunto completo tenga 1 fila (casos
+    degenerados de ``batch_size <= 2`` no se pueden evitar). El orden es
+    reproducible con ``rng``.
+    """
+    n_rows = int(n_rows)
+    batch_size = max(1, int(batch_size))
+    if n_rows <= 0:
+        return []
+    indices = np.arange(n_rows)
+    if rng is not None:
+        rng.shuffle(indices)
+    n_batches = (n_rows + batch_size - 1) // batch_size
+    base, extra = divmod(n_rows, n_batches)
+    batches, start = [], 0
+    for i in range(n_batches):
+        size = base + (1 if i < extra else 0)
+        batches.append(indices[start:start + size])
+        start += size
+    return batches
 
 
 def import_torch_stack():
@@ -726,6 +771,28 @@ class MeanModeImputer(BaseEstimator, TransformerMixin):
         return np.where(np.isnan(X), self.fill_values_, X)
 
 
+class SampleWeightFreeMLPRegressor(MLPRegressor):
+    """``MLPRegressor`` cuyo ``fit(X, y)`` NO expone ``sample_weight``.
+
+    Causa del fallo en sklearn 1.9.1: ``BaseBagging`` detecta si el estimador
+    base consume ``sample_weight`` y, en tal caso, hace el bootstrap pasando
+    pesos de frecuencia (``np.bincount`` de los índices sorteados: ~37 % de
+    filas con peso 0) en vez de reindexar X/y. ``MLPRegressor`` divide por los
+    pesos de CADA mini-lote en ``squared_loss`` (``np.average(...,
+    weights=sample_weight)``); si el lote final (p. ej. ``n_samples % 200``)
+    cae entero en filas con peso 0, numpy lanza
+    ``ZeroDivisionError: Weights sum to zero, can't be normalized``.
+
+    Al ocultar ``sample_weight`` de la firma de ``fit``, ``BaggingRegressor``
+    vuelve a la ruta estándar de bootstrap por indexado de filas (semántica
+    equivalente y determinista con ``random_state``), y ``MLPRegressor``
+    entrena sin pesos de muestra: el fallo numérico desaparece.
+    """
+
+    def fit(self, X, y):
+        return super().fit(X, y)
+
+
 _TORCH_DEVICE_WARNED = False
 
 
@@ -787,6 +854,32 @@ def resolve_torch_device(device=None, stack=None):
     return 'cpu'
 
 
+def _release_torch_cuda_cache(stack=None):
+    """Vacía la caché de CUDA al terminar un método si hay torch+CUDA.
+
+    Usa ``sys.modules`` por defecto (o un ``stack`` explícito) para no forzar
+    una importación tardía de torch después de TensorFlow ni emitir avisos de
+    degradación en los tests. Sin torch o sin CUDA es un no-op inocuo.
+    """
+    try:
+        torch = stack.get('torch') if stack is not None else sys.modules.get('torch')
+        if torch is None:
+            return False
+        cuda = getattr(torch, 'cuda', None)
+        if cuda is None:
+            return False
+        empty_cache = getattr(cuda, 'empty_cache', None)
+        if not callable(empty_cache):
+            return False
+        is_available = getattr(cuda, 'is_available', None)
+        if callable(is_available) and not is_available():
+            return False
+        empty_cache()
+        return True
+    except Exception:
+        return False
+
+
 class TorchModelImputer(BaseEstimator, TransformerMixin):
     """Base de autoencoder/transformer/tabnet: entrenamiento en Torch con
     AdamW (lr, weight_decay) y early stopping de la OLA_CONFIG.
@@ -795,6 +888,11 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
     de 15 métodos se pueden importar sin GPU ni dataset real. Sin torch se usa
     el relleno por media/moda por columna, una DEGRADACIÓN documentada (NO es
     el método); la instalación y la GPU se verifican en destino (Task 10).
+
+    ``fit`` y ``transform`` procesan por mini-lotes de ``torch_batch_size``
+    filas: ``_forward`` recibe sólo el lote y genera máscaras/activaciones
+    acotadas a ese lote (evita el OOM del transformer, cuya máscara completa
+    ``(B·nhead, p, p)`` ocupaba ~1,8 GiB con B=35 000, nhead=4, p=57).
     """
     transductive = False  # Task 8: fit/transform separados, sin fuga en test
     family = 'deep'
@@ -802,7 +900,8 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
     def __init__(self, layers=2, theta=1.75, epochs=50,
                  lr=0.01, weight_decay=0.01, early_stopping=10,
                  seed=42, device=None, variant='dae', nhead=4,
-                 tabnet_n_d=8, tabnet_n_a=8, tabnet_n_steps=3):
+                 tabnet_n_d=8, tabnet_n_a=8, tabnet_n_steps=3,
+                 torch_batch_size=512):
         self.layers = layers
         self.theta = theta
         self.epochs = epochs
@@ -816,6 +915,7 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
         self.tabnet_n_d = tabnet_n_d
         self.tabnet_n_a = tabnet_n_a
         self.tabnet_n_steps = tabnet_n_steps
+        self.torch_batch_size = torch_batch_size
 
     def _build_model(self, stack, n_features):
         """Arquitectura real del método; la implementan las subclases."""
@@ -830,6 +930,16 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
         return ((recon - target) ** 2 * mask).sum() / mask.sum().clamp(min=1)
 
     def fit(self, X, y=None):
+        """Entrena por mini-lotes; la pérdida de época se pondera por celdas
+        observadas (suma de pérdidas de lote × celdas observadas / total de
+        celdas observadas de la época), que es la media global del criterio y
+        se usa igual para early stopping y para la mejor pérdida.
+
+        Cada época permuta las filas (RNG numpy con ``self.seed``) y reparte
+        el total en lotes casi iguales de hasta ``torch_batch_size`` filas para
+        evitar un lote final de tamaño 1 (BatchNorm de TabNet no admite lotes
+        de 1 fila); el denoising del 10 % se aplica dentro de cada lote.
+        """
         X = np.asarray(X, dtype=np.float64)
         observed_np = ~np.isnan(X)
         self.fill_values_ = column_fill_values(X)
@@ -848,20 +958,31 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
         optimizer = optimizer_cls(model.parameters(), lr=self.lr,
                                   weight_decay=self.weight_decay)
         X0 = np.where(observed_np, X, self.fill_values_).astype('float32')
-        tensor = torch.tensor(X0, device=self.device_)
-        mask = torch.tensor(observed_np.astype('float32'), device=self.device_)
+        rng = np.random.default_rng(self.seed)
         best_loss, patience = np.inf, 0
         model.train()
         for _ in range(self.epochs):
-            # Denoising: se ocultan celdas observadas y se reconstruyen las originales.
-            corrupted = torch.where((torch.rand_like(tensor) < 0.1) & mask.bool(),
-                                    torch.zeros_like(tensor), tensor)
-            recon, aux = self._forward(model, corrupted, observed_np)
-            loss = self._loss(recon, aux, tensor, mask)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            value = float(loss.detach().cpu())
+            epoch_loss, epoch_observed = 0.0, 0.0
+            for batch_idx in torch_training_batches(
+                    X0.shape[0], self.torch_batch_size, rng):
+                observed_batch = observed_np[batch_idx]
+                x_batch = torch.tensor(X0[batch_idx], device=self.device_)
+                mask_batch = torch.tensor(
+                    observed_batch.astype('float32'), device=self.device_)
+                # Denoising: se ocultan celdas observadas y se reconstruyen
+                # las originales, sólo dentro del lote actual.
+                corrupted = torch.where(
+                    (torch.rand_like(x_batch) < 0.1) & mask_batch.bool(),
+                    torch.zeros_like(x_batch), x_batch)
+                recon, aux = self._forward(model, corrupted, observed_batch)
+                loss = self._loss(recon, aux, x_batch, mask_batch)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                observed_count = float(observed_batch.sum())
+                epoch_loss += float(loss.detach().cpu()) * observed_count
+                epoch_observed += observed_count
+            value = epoch_loss / max(epoch_observed, 1.0)
             if value < best_loss - 1e-8:
                 best_loss, patience = value, 0
             else:
@@ -873,17 +994,24 @@ class TorchModelImputer(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X):
+        """Imputa por mini-lotes, con ``torch.no_grad()`` y sin límite mínimo
+        de lote (un lote de 1 fila es válido en inferencia)."""
         X = np.asarray(X, dtype=np.float64)
         missing = np.isnan(X)
         out = np.where(missing, self.fill_values_, X)
         if self.model_ is not None:
             torch = self.stack_['torch']
             with torch.no_grad():
-                recon, _ = self._forward(
-                    self.model_,
-                    torch.tensor(out.astype('float32'), device=self.device_),
-                    ~missing)
-                pred = recon.cpu().numpy()
+                pred = np.empty_like(out)
+                for start, stop in torch_row_batches(
+                        out.shape[0], self.torch_batch_size):
+                    observed_batch = ~missing[start:stop]
+                    recon, _ = self._forward(
+                        self.model_,
+                        torch.tensor(out[start:stop].astype('float32'),
+                                     device=self.device_),
+                        observed_batch)
+                    pred[start:stop] = recon.cpu().numpy()
             out = np.where(missing, pred, out)
         return out
 
@@ -988,6 +1116,8 @@ class TransformerImputer(TorchModelImputer):
         torch = self.stack_['torch']
         nhead = transformer_nhead(transformer_d_model(observed.shape[1], self.nhead),
                                   self.nhead)
+        # observed es el lote actual (fit/transform trocean filas): la máscara
+        # (B_lote·nhead, p, p) queda acotada por torch_batch_size.
         attn = torch.from_numpy(transformer_attention_mask(observed, nhead))
         return model(x, attn_mask=attn.to(self.device_)), {}
 
@@ -1090,6 +1220,8 @@ def _deep_imputer(imputer_cls, cfg, random_state):
         tabnet_n_d=cfg.get('tabnet_n_d', OLA_CONFIG['tabnet_n_d']),
         tabnet_n_a=cfg.get('tabnet_n_a', OLA_CONFIG['tabnet_n_a']),
         tabnet_n_steps=cfg.get('tabnet_n_steps', OLA_CONFIG['tabnet_n_steps']),
+        torch_batch_size=cfg.get('torch_batch_size',
+                                 OLA_CONFIG['torch_batch_size']),
         seed=cfg.get('seed', random_state),
         device=cfg.get('device', OLA_CONFIG['device']),
     )
@@ -1318,9 +1450,10 @@ class ImputationExperiment:
                 random_state=rs), cfg)
         elif method_name_lower == 'bagging_mlp':
             return self._iterative_imputer(BaggingRegressor(
-                estimator=MLPRegressor(hidden_layer_sizes=(32,),
-                                       max_iter=cfg.get('mlp_max_iter', 100),
-                                       random_state=rs),
+                estimator=SampleWeightFreeMLPRegressor(
+                    hidden_layer_sizes=(32,),
+                    max_iter=cfg.get('mlp_max_iter', 100),
+                    random_state=rs),
                 n_estimators=cfg.get('n_estimators', 5),
                 random_state=rs), cfg)
         elif method_name_lower == 'boosting':
@@ -1843,6 +1976,10 @@ class ImputationExperiment:
                     print(f"Aviso: la semilla guardada para la repetición {rep+1} "
                           f"({completed[rep + 1].get('rep_seed')}) no coincide con la esperada ({rep_seed})")
                 rec_results = completed[rep + 1].get('results', {})
+                prior_failed = completed[rep + 1].get('failed_methods') or []
+                if prior_failed:
+                    print(f"[AVISO] repetición {rep+1} ya completada con métodos "
+                          f"fallidos: {', '.join(prior_failed)}")
                 for mname in methods_to_eval:
                     if mname in rec_results:
                         results_by_repeat[mname].append(rec_results[mname])
@@ -1852,7 +1989,7 @@ class ImputationExperiment:
                 continue
             rng_rep = np.random.default_rng(rep_seed)
             rep_best_params = {}
-            rep_failed = False
+            failed_methods = []
             
             # Split 70/30
             n = X_complete.shape[0]
@@ -1891,9 +2028,9 @@ class ImputationExperiment:
             # Por cada método
             efficiency = {}
             for mname in methods_to_eval:
+                state = {}
                 try:
                     print(f"\n--- {mname} (rep {rep+1}) ---")
-                    state = {}
 
                     def evaluate_method(mname=mname):
                         """Ajuste + aplicación bajo `analysis.measure_energy` (Task 10)."""
@@ -1931,19 +2068,31 @@ class ImputationExperiment:
                                          'energy_kwh': energy_kwh}
                     results_by_repeat[mname].append(state['res_te'])
                 except Exception as e:
+                    # Fallo DE UN MÉTODO: la repetición NO se pierde; se guarda
+                    # NaN para este método y la lista failed_methods en checkpoint.
                     print(f"Error en {mname} rep {rep+1}: {e}")
-                    rep_failed = True
+                    failed_methods.append(mname)
                     results_by_repeat[mname].append(empty_result())
+                finally:
+                    # Liberar referencias locales y caché CUDA del método (si hay
+                    # torch+CUDA); sin torch es inocuo. Las excepciones FATALES
+                    # fuera de este bucle no se capturan y no checkpointean la rep.
+                    state.clear()
+                    _release_torch_cuda_cache()
+            if failed_methods:
+                print(f"[AVISO] repetición {rep+1} con métodos fallidos: "
+                      f"{', '.join(failed_methods)}")
             efficiency_by_rep.append(efficiency)
 
-            if checkpoint is not None and not rep_failed:
+            if checkpoint is not None:
                 results_this_rep = {
                     mname: results_by_repeat[mname][-1]
                     for mname in methods_to_eval
                     if results_by_repeat[mname]
                 }
                 checkpoint.append_rep(rep + 1, rep_seed, results_this_rep,
-                                      rep_best_params, efficiency=efficiency)
+                                      rep_best_params, efficiency=efficiency,
+                                      failed_methods=failed_methods or None)
 
         # Agregación (Step 6): mediana [IQR] y media±std POR MÉTRICA sobre las
         # repeticiones HoldOut; nunca se promedian medidas de la CV interna.

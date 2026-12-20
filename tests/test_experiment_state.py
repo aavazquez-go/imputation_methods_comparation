@@ -153,6 +153,30 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(state.reps[1]["results"]["mean"]["mse"], 0.1)
         self.assertIsNone(state.reps[1]["results"]["mean"]["error_rate_categorical"])
 
+    def test_append_rep_with_failed_methods_and_legacy_compatibility(self):
+        cp = Checkpoint(self.path)
+        cp.validate_meta(META)
+        cp.append_rep(1, 111, {"mean": {"mse": 0.1}},
+                      {}, failed_methods=["transformer", "bagging_mlp"])
+        cp.append_rep(2, 222, {"mean": {"mse": 0.2}}, {})
+        state = cp.load()
+        self.assertEqual(state.reps[1]["failed_methods"],
+                         ["transformer", "bagging_mlp"])
+        self.assertNotIn("failed_methods", state.reps[2])
+
+        # Registro antiguo (sin la clave failed_methods) sigue cargando igual.
+        legacy = {
+            "rep": 3, "rep_seed": 333, "finished_at": "2026-12-16T00:00:00",
+            "best_params": {},
+            "results": {"mean": {key: 0.3 for key in RESULT_METRICS}},
+        }
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(legacy) + "\n")
+        state = cp.load()
+        self.assertEqual(sorted(state.reps), [1, 2, 3])
+        self.assertNotIn("failed_methods", state.reps[3])
+        self.assertEqual(state.reps[3]["results"]["mean"]["mse"], 0.3)
+
     def test_truncated_last_line_is_ignored(self):
         cp = Checkpoint(self.path)
         cp.validate_meta(META)
